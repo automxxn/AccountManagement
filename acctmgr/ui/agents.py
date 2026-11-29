@@ -36,7 +36,13 @@ CHECKS = [
     ("reopen", "재시작 후 기다렸다가 다시 열기", True),
     ("minimize_ld", "작업이 끝나면 LD CLOUD 창 최소화", True),
     ("autostart_open", "윈도우 켜질 때 자동으로 클라우드 열기", True),
+    ("tailscale", "Tailscale 연결을 확인한 뒤 메이플스토리월드 켜기", False),
 ]
+CHECK_TIPS = {
+    "tailscale": "켜면: A/B 로그인 전과 재시작한 뒤에 Tailscale을 켜고, 연결이 확인돼야만 메이플스토리월드를 켜요 (안 되면 멈춤)\n"
+                 "끄면: Tailscale은 건드리지 않고 바로 켜요 (다른 VPN을 쓰는 컴퓨터)\n"
+                 "실행기 26.11.30.1부터 돼요. 그 전 실행기는 항상 Tailscale을 확인해요",
+}
 HOTKEYS = [("hk_open", "시작 단축키"), ("hk_restart", "재시작 단축키"), ("hk_a", "A 로그인 단축키"), ("hk_b", "B 로그인 단축키")]
 
 
@@ -214,6 +220,7 @@ class AgentSettingsDialog(QDialog):
         for key, label, default in CHECKS:
             cb = QCheckBox(label)
             cb.setChecked(bool(cur.get(key, default)))
+            cb.setToolTip(CHECK_TIPS.get(key, ""))
             self.checks[key] = cb
             form.addRow("", cb)
         # 로그인 전에 먼저 재시작 (A/B 한 묶음 + 전체 선택)
