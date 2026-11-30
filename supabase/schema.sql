@@ -861,11 +861,26 @@ end $$;
 
 -- ============================================================ 팀 관리 (총관리자)
 -- p_check: 새 팀 열쇠로 만든 확인값, p_box: 새 팀 열쇠를 총관리자의 팀 암호로 잠근 것
-create or replace function public.create_team(p_name text, p_check text, p_box text) returns bigint
+-- 팀 암호를 바꾼 적이 있으면, 지금 팀 암호로 연 프로그램만 새 팀 열쇠를 저장할 수 있다.
+-- (예전 암호로 열어 둔 프로그램이 예전 열쇠로 잠근 팀을 만들면 새 암호로 열 수 없으므로)
+-- p_master = 그 프로그램이 열 때 쓴 확인값(app_settings.key_check). 팀 암호 바꾸기와 동시에 일어나지 않게 줄을 잠근다.
+create or replace function public._check_master(p_master text) returns void
+language plpgsql set search_path = public as $$
+declare v_check text;
+begin
+    select value into v_check from app_settings where key = 'key_check' for share;
+    if exists (select 1 from app_settings where key = 'key_changed') and p_master is distinct from v_check then
+        raise exception '팀 암호가 바뀌었어요. 이 PC의 AM을 최신 버전으로 업데이트하고 다시 켠 뒤, 새 팀 암호를 입력하세요.';
+    end if;
+end $$;
+
+drop function if exists public.create_team(text, text, text);
+create or replace function public.create_team(p_name text, p_check text, p_box text, p_master text default null) returns bigint
 language plpgsql security definer set search_path = public as $$
 declare v_id bigint;
 begin
     if not is_super() then raise exception '팀은 총관리자만 만들 수 있어요.'; end if;
+    perform _check_master(p_master);
     if trim(coalesce(p_name, '')) = '' then raise exception '팀 이름을 입력하세요.'; end if;
     if exists (select 1 from teams where name = trim(p_name)) then raise exception '같은 이름의 팀이 이미 있어요.'; end if;
     insert into teams (name, key_check, join_code) values (trim(p_name), p_check, _new_join_code()) returning id into v_id;
@@ -907,10 +922,17 @@ begin
 end $$;
 
 -- 총관리자 프로그램이 처음 팀 열쇠를 정하거나(확인값이 빈 팀) 팀 암호로 잠근 사본을 저장할 때
-create or replace function public.set_team_secret(p_id bigint, p_check text, p_box text) returns void
+drop function if exists public.set_team_secret(bigint, text, text);
+create or replace function public.set_team_secret(p_id bigint, p_check text, p_box text, p_master text default null) returns void
 language plpgsql security definer set search_path = public as $$
 begin
     if not is_super() then raise exception '총관리자만 할 수 있어요.'; end if;
+    -- 이미 다 정해진 팀이면 아무것도 바꾸지 않는다 (예전 암호로 열어 둔 프로그램이 불러도 안전)
+    if exists (select 1 from team_master where team_id = p_id)
+       and exists (select 1 from teams where id = p_id and key_check <> '') then
+        return;
+    end if;
+    perform _check_master(p_master);
     update teams set key_check = p_check where id = p_id and key_check = '';
     insert into team_master (team_id, box) values (p_id, p_box) on conflict (team_id) do nothing;
 end $$;
@@ -961,6 +983,48 @@ begin
     end if;
     insert into app_settings (key, value) values ('key_salt', p_salt), ('key_check', p_check);
     perform _log('팀 암호 설정', '');
+end $$;
+
+-- 팀 암호 바꾸기: 팀 열쇠는 그대로 두고, 그 열쇠를 새 암호로 다시 잠근 것(p_boxes = {팀 id: 잠근 열쇠})으로 한 번에 바꾼다.
+-- 하나라도 맞지 않으면 전부 취소된다. 계정 비밀번호와 사람들에게 넘겨준 열쇠는 건드리지 않는다.
+create or replace function public.change_team_key(p_old_check text, p_salt text, p_check text, p_boxes jsonb) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_check text; v_teams bigint[]; v_given bigint[]; v_n integer;
+begin
+    if not is_super() then raise exception '총관리자만 할 수 있어요.'; end if;
+    select value into v_check from app_settings where key = 'key_check' for update;
+    if v_check is null then raise exception '팀 암호가 아직 설정되지 않았어요.'; end if;
+    if v_check is distinct from p_old_check then
+        raise exception '다른 PC에서 팀 암호를 이미 바꿨어요. AM을 다시 켜고 새 팀 암호를 입력하세요.';
+    end if;
+    if coalesce(p_salt, '') = '' or coalesce(p_check, '') not like 'enc1:_%' or p_check = v_check
+       or p_boxes is null or jsonb_typeof(p_boxes) <> 'object' then
+        raise exception '새 팀 암호 정보가 올바르지 않아서 바꾸지 않았어요.';
+    end if;
+    if exists (select 1 from jsonb_each(p_boxes) b
+                where b.key !~ '^[0-9]+$' or jsonb_typeof(b.value) <> 'string' or (b.value #>> '{}') not like 'enc1:_%') then
+        raise exception '새 팀 암호 정보가 올바르지 않아서 바꾸지 않았어요.';
+    end if;
+    if exists (select 1 from teams where key_check = '') then
+        raise exception '열쇠가 아직 없는 팀이 있어요. 새로고침(F5)한 뒤 다시 하세요. (바뀐 것은 없어요)';
+    end if;
+    select array_agg(id order by id) into v_teams from teams;
+    select array_agg(k::bigint order by k::bigint) into v_given from jsonb_object_keys(p_boxes) k;
+    if v_teams is null or v_teams is distinct from v_given then
+        raise exception '그 사이에 팀 목록이 바뀌었어요. 다시 해 주세요. (바뀐 것은 없어요)';
+    end if;
+    insert into team_master (team_id, box)
+    select b.key::bigint, b.value from jsonb_each_text(p_boxes) b
+    on conflict (team_id) do update set box = excluded.box;
+    get diagnostics v_n = row_count;
+    if v_n <> cardinality(v_teams) then raise exception '팀 열쇠를 다 바꾸지 못해서 취소했어요.'; end if;
+    update app_settings set value = p_salt where key = 'key_salt';
+    get diagnostics v_n = row_count;
+    if v_n <> 1 then raise exception '팀 암호를 바꾸지 못해서 취소했어요.'; end if;
+    update app_settings set value = p_check where key = 'key_check';
+    insert into app_settings (key, value) values ('key_changed', now()::text)
+    on conflict (key) do update set value = excluded.value;
+    perform _log('팀 암호 변경', '');
 end $$;
 
 -- ============================================================ 게임 종류 (팀 관리자)
@@ -1614,10 +1678,10 @@ grant execute on function
     public.save_pc(jsonb), public.delete_pc(bigint), public.swap_pc_numbers(bigint, bigint),
     public.assign_account(bigint, integer, bigint), public.unassign_slot(bigint, integer),
     public.move_account(bigint, bigint, integer),
-    public.save_profile(jsonb), public.create_team(text, text, text), public.rename_team(bigint, text),
-    public.delete_team(bigint), public.set_team_secret(bigint, text, text),
+    public.save_profile(jsonb), public.create_team(text, text, text, text), public.rename_team(bigint, text),
+    public.delete_team(bigint), public.set_team_secret(bigint, text, text, text),
     public.register_key(text, text, text), public.grant_team_key(bigint, uuid, text, text),
-    public.set_team_key(text, text), public.set_games(bigint, jsonb),
+    public.set_team_key(text, text), public.change_team_key(text, text, text, jsonb), public.set_games(bigint, jsonb),
     public.last_change(bigint), public.import_data(bigint, jsonb),
     public._my_agent_pc(), public._pc_team(bigint), public._can_control(bigint), public._cloud_id(text), public._cloud_name(text),
     public.agent_register(text, text, text), public.agent_sync(jsonb, jsonb), public.agent_report(bigint, text, text, text),

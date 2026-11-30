@@ -7,10 +7,11 @@ from PySide6.QtWidgets import (
     QProgressBar, QRadioButton, QVBoxLayout, QWidget,
 )
 
-from ..cloud import CloudRepository, NeedPassword
+from ..cloud import CloudRepository, KeyChangeUnclear, NeedPassword
 from ..crypto import protect_key, unprotect_key
 from ..db import Repository, RepoError
 from ..defaults import built_in
+from .bg import bg
 from .common import T, button, muted, px
 
 SETTINGS = ("AccountManagement", "AccountManagement")
@@ -287,6 +288,41 @@ class PassphraseDialog(QDialog):
         return self.p1.text()
 
 
+# ---------------------------------------------------------------- 팀 암호 열쇠를 이 PC에 저장 (Windows 계정으로 잠금)
+# team_key = 지금 쓰는 열쇠, team_key_new = 팀 암호를 바꾸는 중인 새 열쇠 (서버에서 바뀐 게 확인되면 team_key로 옮김)
+def _read_key(name: str) -> bytes | None:
+    stored = settings().value(name, "")
+    try:
+        return unprotect_key(stored) if stored else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_key(name: str, key: bytes) -> bool:
+    """저장하고, 디스크에 써졌는지 + 다시 풀어서 똑같은지까지 확인."""
+    try:
+        s = settings()
+        s.setValue(name, protect_key(key))
+        s.sync()
+        return s.status() == QSettings.NoError and _read_key(name) == key
+    except (OSError, ValueError):
+        return False
+
+
+def save_new_team_key(url: str, key: bytes) -> None:
+    """팀 암호를 바꾸기 직전: 새 열쇠를 지금 열쇠와 따로 저장. 저장이 안 되면 바꾸지 않게 오류."""
+    if not _write_key("team_key_new/" + url, key):
+        raise RepoError("새 열쇠를 이 PC에 저장하지 못해서 멈췄어요. 바뀐 것은 없어요.")
+
+
+def confirm_new_team_key(url: str, key: bytes) -> bool:
+    """서버에서 바뀐 게 확인된 뒤: 새 열쇠를 지금 열쇠로. 저장이 안 되면 team_key_new를 남겨 둔다 (다음에 그걸로 열림)."""
+    if not _write_key("team_key/" + url, key):
+        return False
+    settings().remove("team_key_new/" + url)
+    return True
+
+
 def _unlock_super(repo: CloudRepository) -> bool:
     """총관리자: 팀 암호로 모든 팀 열쇠를 연다."""
     s = settings()
@@ -299,9 +335,13 @@ def _unlock_super(repo: CloudRepository) -> bool:
         key = repo.create_team_key(dlg.value())
         s.setValue(store_key, protect_key(key))
         return True
-    stored = s.value(store_key, "")
-    key = unprotect_key(stored) if stored else None
+    key = _read_key(store_key)
     if key and repo.unlock(key):
+        return True
+    # 팀 암호를 바꾸다가 답을 못 받고 꺼졌지만 서버에서는 바뀐 경우: 그때 저장해 둔 새 열쇠로 연다
+    new = _read_key("team_key_new/" + repo.url)
+    if new and repo.unlock(new):
+        confirm_new_team_key(repo.url, new)
         return True
     while True:
         dlg = PassphraseDialog(create=False)
@@ -312,6 +352,117 @@ def _unlock_super(repo: CloudRepository) -> bool:
             s.setValue(store_key, protect_key(key))
             return True
         QMessageBox.warning(None, "팀 암호", "팀 암호가 맞지 않아요.")
+
+
+class ChangePassphraseDialog(QDialog):
+    """총관리자: 팀 암호를 새로 정하기 (지금 암호를 몰라도, AM이 열려 있으면 바꿀 수 있다)."""
+
+    def __init__(self, repo: CloudRepository, parent=None):
+        super().__init__(parent)
+        self.repo = repo
+        self.busy = False
+        self.setWindowTitle("팀 암호 바꾸기")
+        self.resize(px(480), px(380))
+        hint = QLabel("새 총관리자 팀 암호를 정해요. <b>지금 암호를 몰라도 돼요.</b><br>"
+                      "등록한 계정과 비밀번호, 근무자가 쓰는 열쇠는 그대로예요.<br><br>"
+                      "• 이 PC에서는 새 암호를 다시 입력하지 않아도 돼요.<br>"
+                      "• 총관리자로 쓰는 <b>다른 PC</b>에서는 AM을 다시 켤 때 새 암호를 한 번 입력해야 해요.<br>"
+                      "• 새 암호도 <b>나중에 다시 볼 수 없어요.</b> 먼저 안전한 곳에 적어 두세요.")
+        hint.setTextFormat(Qt.RichText)
+        hint.setWordWrap(True)
+        hint.setObjectName("hintBox")
+        self.p1, self.p2 = QLineEdit(), QLineEdit()
+        for e in (self.p1, self.p2):
+            e.setEchoMode(QLineEdit.Password)
+            e.textChanged.connect(self._check)
+        self.p1.setPlaceholderText("8자 이상")
+        self.show_pw = QCheckBox("입력한 암호 보기")
+        self.show_pw.toggled.connect(lambda on: [e.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password)
+                                                 for e in (self.p1, self.p2)])
+        self.noted = QCheckBox("새 암호를 안전한 곳에 적어 뒀어요")
+        self.noted.toggled.connect(self._check)
+        form = QFormLayout()
+        form.addRow("새 팀 암호", self.p1)
+        form.addRow("한 번 더", self.p2)
+        form.addRow("", self.show_pw)
+        form.addRow("", self.noted)
+        self.state = muted("")
+        self.state.setWordWrap(True)
+        self.ok_btn = button("바꾸기", "primary", self._start)
+        self.cancel_btn = button("취소", "", self.reject)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self.ok_btn)
+        row.addWidget(self.cancel_btn)
+        lay = QVBoxLayout(self)
+        lay.addWidget(hint)
+        lay.addLayout(form)
+        lay.addWidget(self.state)
+        lay.addStretch(1)
+        lay.addLayout(row)
+        self._check()
+
+    def _check(self, *_):
+        a, b = self.p1.text(), self.p2.text()
+        why = ""
+        if a and len(a) < 8:
+            why = "8자 이상으로 정하세요."
+        elif a and a != a.strip():
+            why = "암호 앞뒤에 빈칸이 있어요. 빈칸을 지우세요."
+        elif b and a != b:
+            why = "두 칸의 암호가 달라요."
+        elif a and a == b and not self.noted.isChecked():
+            why = "암호를 적어 두고 위 칸을 체크하세요."
+        self.state.setText(why)
+        self.ok_btn.setEnabled(not self.busy and bool(a) and a == b and not why)
+
+    def _lock(self, on: bool) -> None:
+        self.busy = on
+        for w in (self.p1, self.p2, self.noted, self.cancel_btn):
+            w.setEnabled(not on)
+        self._check()
+        if on:
+            self.state.setText("바꾸는 중이에요. 끝날 때까지 AM을 끄지 마세요…")
+
+    def _start(self) -> None:
+        if self.busy or not self.ok_btn.isEnabled():
+            return
+        repo, new = self.repo, self.p1.text()
+        self._lock(True)
+        # 다른 서버 일과 겹치지 않게 같은 작업 줄에서 (열쇠를 다시 읽는 일과 섞이지 않음)
+        bg().run(repo, lambda: repo.change_team_key(new, lambda key: save_new_team_key(repo.url, key)),
+                 self._done, self._fail)
+
+    def _done(self, key: bytes) -> None:
+        saved = confirm_new_team_key(self.repo.url, key)
+        self._lock(False)
+        QMessageBox.information(self, "팀 암호", "팀 암호를 바꿨어요.\n\n총관리자로 쓰는 다른 PC에서는 AM을 다시 켜고 "
+                                "새 암호를 입력하세요."
+                                + ("" if saved else "\n\n이 PC에서도 AM을 다시 켤 때 새 암호를 물을 수 있어요."))
+        self.accept()
+
+    def _fail(self, e) -> None:
+        self._lock(False)
+        if isinstance(e, KeyChangeUnclear):
+            # 바뀌었을 수도 있다: 지금 열쇠와 새 열쇠가 모두 이 PC에 있으니, 다시 켜면 맞는 쪽으로 열린다
+            QMessageBox.warning(self, "팀 암호", f"{e}\n\n지금 쓰던 열쇠와 새 열쇠를 모두 이 PC에 저장해 뒀어요.\n"
+                                "• 새로 정한 암호를 적은 메모를 버리지 마세요.\n"
+                                "• 인터넷 연결을 확인하고 AM을 완전히 껐다가 다시 켜세요. 맞는 열쇠로 열려요.\n"
+                                "• 다시 켜기 전에는 팀 암호를 또 바꾸거나 새 팀을 만들지 마세요.")
+            self.reject()
+            return
+        # 서버가 거절했거나 보내기 전에 멈춤 → 바뀌지 않음. (저장해 둔 새 열쇠는 남아 있어도 서버와 안 맞아 쓰이지 않는다)
+        QMessageBox.warning(self, "팀 암호를 바꾸지 못했어요", str(e) if isinstance(e, RepoError) else f"오류: {e}")
+
+    def reject(self) -> None:
+        if not self.busy:   # 바꾸는 중에는 Esc나 X로 닫히지 않게
+            super().reject()
+
+    def closeEvent(self, e) -> None:
+        if self.busy:
+            e.ignore()
+        else:
+            super().closeEvent(e)
 
 
 def _personal_key(repo: CloudRepository) -> None:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -27,6 +28,14 @@ LOGIN_DOMAIN = "acctmgr.app"
 def to_email(login: str) -> str:
     login = login.strip()
     return login if "@" in login else f"{login}@{LOGIN_DOMAIN}"
+
+
+class ServerUnclear(RepoError):
+    """요청을 보냈는데 답을 못 받음 (인터넷 끊김, 서버 오류). 서버에서 처리됐는지 알 수 없다."""
+
+
+class KeyChangeUnclear(RepoError):
+    """팀 암호를 바꾸는 요청을 보냈는데, 바뀌었는지 확인하지 못함."""
 
 
 class NeedPassword(RepoError):
@@ -50,6 +59,8 @@ class CloudRepository:
         self.team_id: int | None = None      # 지금 고른 팀
         self.ciphers: dict = {}              # 팀 id → 그 팀 열쇠
         self.master: Cipher | None = None    # 총관리자의 팀 암호 열쇠
+        self.master_check: str | None = None  # 그 열쇠로 확인한 서버의 확인값 (팀 암호가 그 뒤로 바뀌었는지 서버가 비교)
+        self._key_change_unclear = False      # 팀 암호를 바꾸는 중 답을 못 받음 (다시 켤 때까지 또 바꾸기 금지)
         self.private_key: bytes | None = None  # 내 개인 열쇠(비공개)
         self._password: str | None = None    # 로그인 직후 개인 열쇠를 풀 때만 잠깐 기억
 
@@ -81,12 +92,14 @@ class CloudRepository:
         try:
             r = self.http.request(method, self.url + path, headers=self._headers(), **kw)
         except httpx.HTTPError:
-            raise RepoError("서버에 연결할 수 없어요. 인터넷 연결과 연결 설정(주소)을 확인하세요.")
+            raise ServerUnclear("서버에 연결할 수 없어요. 인터넷 연결과 연결 설정(주소)을 확인하세요.")
         if r.status_code == 401 and retry and self.refresh_token and not path.startswith("/auth/"):
             with self._auth_lock:
                 if self.access_token == used:   # 다른 줄이 이미 새로 받았으면 그걸 쓴다
                     self._refresh()
             return self._request(method, path, retry=False, **kw)
+        if r.status_code >= 500:
+            raise ServerUnclear(str(self._error(r)))
         if r.status_code >= 400:
             raise self._error(r)
         if not r.content:
@@ -182,8 +195,9 @@ class CloudRepository:
         salt = new_salt()
         key = derive_key(passphrase, salt)
         cipher = Cipher(key)
-        self._rpc("set_team_key", {"p_salt": salt, "p_check": cipher.check_token()})
-        self.master = cipher
+        check = cipher.check_token()
+        self._rpc("set_team_key", {"p_salt": salt, "p_check": check})
+        self.master, self.master_check = cipher, check
         self._open_teams_as_super()
         return key
 
@@ -193,7 +207,7 @@ class CloudRepository:
             return False
         cipher = Cipher(key)
         if cipher.verify(info[1]):
-            self.master = cipher
+            self.master, self.master_check = cipher, info[1]
             self._open_teams_as_super()
             return True
         return False
@@ -204,6 +218,69 @@ class CloudRepository:
             return None
         key = derive_key(passphrase, info[0])
         return key if self.unlock(key) else None
+
+    def change_team_key(self, passphrase: str, save_new_key=None) -> bytes:
+        """총관리자 팀 암호를 새로 정한다 (지금 암호는 몰라도 됨: 이미 열려 있는 열쇠를 쓴다). 새 열쇠를 돌려준다.
+
+        팀 열쇠는 바꾸지 않고 새 암호로 다시 잠그기만 하므로 계정 비밀번호는 그대로다.
+        1) 모든 팀 열쇠를 열어 확인 → 2) 새 암호로 잠그고, 암호부터 다시 계산해서 풀리는지 확인
+        → 3) save_new_key(새 열쇠)로 이 PC에 먼저 저장 → 4) 서버에서 한 번에 바꿈.
+        3까지 실패하면 서버는 그대로다. 4의 답을 못 받으면 서버를 다시 읽어 확인한다.
+        """
+        m = self.master
+        if not self.me.is_super or m is None:
+            raise RepoError("총관리자만 팀 암호를 바꿀 수 있어요.")
+        if len(passphrase) < 8:
+            raise RepoError("팀 암호는 8자 이상이어야 해요.")
+        if self._key_change_unclear:
+            raise RepoError("방금 팀 암호가 바뀌었는지 확인하지 못했어요. AM을 완전히 껐다가 다시 켠 뒤에 하세요.")
+        info = self.team_key_info()
+        if not info or not m.verify(info[1]):
+            raise RepoError("다른 PC에서 팀 암호를 이미 바꿨어요. AM을 다시 켜고 새 팀 암호를 입력하세요. (지금 바뀐 것은 없어요)")
+        teams = self.list_teams()
+        boxes = {r["team_id"]: r["box"] for r in self._get("team_master", {"select": "team_id,box"})}
+        keys = {}
+        for t in teams:
+            key = m.unwrap(boxes.get(t.id, ""))
+            if key is None or not t.key_check or not Cipher(key).verify(t.key_check):
+                raise RepoError(f"'{t.name}' 팀의 열쇠를 열 수 없어서 멈췄어요. 바뀐 것은 없어요.")
+            keys[t.id] = key
+        if not keys:
+            raise RepoError("팀이 없어서 바꿀 수 없어요.")
+        salt = new_salt()
+        new_key_ = derive_key(passphrase, salt)
+        new = Cipher(new_key_)
+        check = new.check_token()
+        new_boxes = {str(tid): new.wrap(k) for tid, k in keys.items()}
+        again = Cipher(derive_key(passphrase, salt))   # 다음에 암호를 입력했을 때와 똑같이 계산해서 확인
+        if not again.verify(check) or any(again.unwrap(new_boxes[str(tid)]) != k for tid, k in keys.items()):
+            raise RepoError("새 암호로 잠근 열쇠를 확인하지 못해서 멈췄어요. 바뀐 것은 없어요.")
+        if save_new_key:
+            save_new_key(new_key_)
+        try:
+            self._rpc("change_team_key", {"p_old_check": info[1], "p_salt": salt, "p_check": check, "p_boxes": new_boxes})
+        except Exception as e:   # noqa: BLE001
+            # 서버가 분명히 거절한 것(4xx)만 '안 바뀜'. 끊김, 서버 오류, 깨진 답은 서버를 다시 읽어 확인한다
+            if isinstance(e, RepoError) and not isinstance(e, ServerUnclear):
+                raise
+            if not self._key_changed_to(check):
+                self._key_change_unclear = True   # 다시 켜기 전에는 또 바꾸지 못하게 (저장해 둔 새 열쇠를 덮어쓰지 않게)
+                raise KeyChangeUnclear("서버의 답을 받지 못해서 팀 암호가 바뀌었는지 확인하지 못했어요.") from e
+        self.master, self.master_check = new, check
+        return new_key_
+
+    def _key_changed_to(self, check: str, tries: int = 4, wait: float = 1.5) -> bool:
+        """답을 못 받은 '팀 암호 바꾸기'가 서버에서 처리됐는지 몇 번 확인. 못 봤다고 해서 안 바뀐 것은 아니다 (늦게 될 수 있음)."""
+        for i in range(tries):
+            if i:
+                time.sleep(wait)
+            try:
+                info = self.team_key_info()
+            except RepoError:
+                continue
+            if info and info[1] == check:
+                return True
+        return False
 
     def _open_teams_as_super(self) -> None:
         """팀 암호로 모든 팀 열쇠를 연다. 열쇠가 아직 없는 팀은 새로 만들어 저장한다."""
@@ -216,11 +293,13 @@ class CloudRepository:
                 key = m.unwrap(boxes[t.id]) if t.id in boxes else None
                 if key is None and t.key_check and m.verify(t.key_check):
                     key = m.key  # 1팀: 예전부터 팀 암호 열쇠 자체가 팀 열쇠
-                    self._rpc("set_team_secret", {"p_id": t.id, "p_check": "", "p_box": m.wrap(key)})
+                    if t.id not in boxes:   # 이미 있으면 다른 PC에서 새 팀 암호로 다시 잠근 것 → 건드리지 않음
+                        self._rpc("set_team_secret", {"p_id": t.id, "p_check": "", "p_box": m.wrap(key),
+                                                      "p_master": self.master_check})
                 elif key is None and not t.key_check:
                     key = new_key()
                     self._rpc("set_team_secret", {"p_id": t.id, "p_check": Cipher(key).check_token(),
-                                                  "p_box": m.wrap(key)})
+                                                  "p_box": m.wrap(key), "p_master": self.master_check})
                     saved = True
                     continue
                 if key and Cipher(key).verify(t.key_check):
@@ -347,7 +426,7 @@ class CloudRepository:
         key = new_key()
         c = Cipher(key)
         tid = int(self._rpc("create_team", {"p_name": name, "p_check": c.check_token(),
-                                            "p_box": self.master.wrap(key)}))
+                                            "p_box": self.master.wrap(key), "p_master": self.master_check}))
         self.ciphers[tid] = c
         self.teams = self.list_teams()
         return tid

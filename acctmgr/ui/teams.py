@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from .bg import reload_async
 from .common import button, copy_text, fit_columns, page_header, px, run_safely, style_table, zoom_rows
+from .connect import ChangePassphraseDialog
 from .sheet import SheetNav
 
 COLS = ["팀 이름", "관리자", "근무자", "컴퓨터", "계정", "실행 코드", ""]
@@ -53,7 +54,9 @@ class TeamsTab(QWidget):
         lay.setContentsMargins(28, 24, 28, 20)
         lay.setSpacing(14)
         lay.addWidget(page_header("팀 관리", "팀을 만들고 이름을 바꾸거나 지워요",
-                                  [button("+ 팀 추가", "primary", self._add)]))
+                                  [button("팀 암호 바꾸기", "", self._change_passphrase,
+                                          "총관리자 팀 암호를 새로 정해요. 지금 암호를 몰라도 돼요"),
+                                   button("+ 팀 추가", "primary", self._add)]))
         lay.addWidget(hint)
         lay.addWidget(self.table, 1)
 
@@ -116,6 +119,9 @@ class TeamsTab(QWidget):
     def restyle(self) -> None:
         self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 44))
         fit_columns(self.table, mins={0: 160, 1: 160}, caps={1: 420})
+
+    def _change_passphrase(self) -> None:
+        ChangePassphraseDialog(self.repo, self).exec()
 
     def _add(self) -> None:
         name, ok = QInputDialog.getText(self, "팀 추가", "새 팀 이름")
