@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont
@@ -76,15 +77,87 @@ def _took(c: dict) -> str:
     return " · ".join(parts)
 
 
-def _agent_cloud(ag: Agent) -> str:
-    """그 PC 실행기가 여는 클라우드 이름 ('이름 #ID' → 이름)."""
-    return ((ag.state.get("cfg") or {}).get("cloud") or "").split(" #")[0].strip()
-
-
 def cloud_id(c: str | None) -> str:
     """'클라우드22번 #5421329' → '5421329' (LD 기기 번호, 이름이 바뀌어도 그대로)."""
     c = c or ""
     return c.split("#", 1)[1].strip() if "#" in c else ""
+
+
+NO_NAME = "(이름 모름)"
+
+
+def _split_cloud(c: str) -> tuple[str, str]:
+    """'클라우드22번 #5421329' → ('클라우드22번', '5421329')"""
+    name, sep, cid = (c or "").rpartition(" #")
+    return (name.strip(), cid.strip()) if sep else ((c or "").strip(), "")
+
+
+def _seen_at(ag: Agent) -> float:
+    """실행기가 마지막으로 연락한 시각 (초, 서버 시계)."""
+    try:
+        return datetime.strptime(ag.last_seen[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def latest_names(agents: list) -> dict[str, str]:
+    """기기 번호 → 지금 이름. PC마다 목록을 읽은 때가 달라 이름이 다를 수 있으니 가장 최근에 확인한 이름을 고른다.
+
+    실행기(26.12.1.1 이상)는 이름을 LD에서 확인한 시각을 알려 준다 (state.names). 예전 실행기는 시각이 없어서
+    시각이 있는 이름이 먼저고, 모두 없으면 더 많은 PC가 알려 준 이름을 쓴다.
+    """
+    best: dict[str, dict[str, list]] = {}
+    for ag in agents:
+        info = (ag.state or {}).get("names")
+        info = info if isinstance(info, dict) else {}
+        later = info.get("later") if isinstance(info.get("later"), dict) else {}
+        unseen = set(info.get("unseen") or [])
+        limit = _seen_at(ag)   # 그 PC 시계가 앞서 있어도 마지막 연락보다 나중일 수는 없음
+        done = set()
+        for d in ag.devices:
+            name, cid = _split_cloud(d)
+            if not cid or not name or name == NO_NAME or cid in done:
+                continue   # 같은 번호가 두 번이면 앞의 것 (뒤의 것은 예전 실행기가 남긴 옛 이름)
+            done.add(cid)
+            try:
+                at = 0.0 if cid in unseen else min(float(later.get(cid) or info.get("at") or 0), limit)
+            except (TypeError, ValueError):
+                at = 0.0
+            v = best.setdefault(cid, {}).setdefault(name, [0.0, 0])
+            v[0] = max(v[0], at)
+            v[1] += 1
+    return {cid: max(names, key=lambda n: (names[n][0], names[n][1], n)) for cid, names in best.items()}
+
+
+def now_cloud(c: str | None, names: dict) -> str:
+    """'옛 이름 #번호' → '지금 이름 #번호' (모르는 번호면 그대로)."""
+    cid = _split_cloud(c or "")[1]
+    return f"{names[cid]} #{cid}" if cid in names else (c or "")
+
+
+def update_cloud_combo(combo: QComboBox, devices: list, names: dict) -> None:
+    """열려 있는 고르기 칸: 이름이 바뀐 기기는 새 이름으로, 새 기기는 추가 (고른 것과 직접 쓴 글자는 그대로)."""
+    if combo.view().isVisible():
+        return   # 고르는 중이면 다음 차례에
+    combo.blockSignals(True)
+    text = combo.currentText()
+    have = set()
+    for i in range(combo.count()):
+        old = combo.itemText(i)
+        new = now_cloud(old, names)
+        have.add(_split_cloud(new)[1])
+        if new != old:
+            combo.setItemText(i, new)
+            if combo.itemData(i) is not None:
+                combo.setItemData(i, new)
+    for d in devices:
+        if _split_cloud(d)[1] not in have:
+            combo.addItem(d, d)
+    if combo.isEditable():
+        new = now_cloud(text, names)
+        if new != combo.currentText():
+            combo.setEditText(new)
+    combo.blockSignals(False)
 
 
 def cloud_sort_key(c: str):
@@ -177,9 +250,12 @@ class AgentSettingsDialog(QDialog):
     """
 
     def __init__(self, repo, pc, agent: Agent | None, parent=None, bulk: list | None = None,
-                 all_pcs: list | None = None, linked: set | None = None, devices: list | None = None):
+                 all_pcs: list | None = None, linked: set | None = None, devices: list | None = None,
+                 names: dict | None = None):
         super().__init__(parent)
         self.repo, self.pc, self.agent = repo, pc, agent
+        self.reload_id = None   # [목록 다시 읽기]로 보낸 명령 번호 (결과를 기다리는 중)
+        names = names or latest_names([agent] if agent else [])
         self.linked = linked or set()
         self.bulk = bulk
         self.unlinked = False
@@ -189,8 +265,10 @@ class AgentSettingsDialog(QDialog):
         cur.update(pc.agent_settings or {})                              # 여기서 정한 값이 우선
         self.cloud = QComboBox()
         self.cloud.setEditable(True)
-        items = sorted(set(devices or []) | set(agent.devices if agent else []), key=cloud_sort_key)
-        if cur.get("cloud") and cur["cloud"] not in items:
+        cur["cloud"] = now_cloud(cur.get("cloud"), names)   # 저장된 건 바꾸기 전 이름일 수 있음
+        items = sorted(set(devices or []) | {now_cloud(d, names) for d in (agent.devices if agent else [])
+                                             if not d.startswith(NO_NAME)}, key=cloud_sort_key)
+        if cur["cloud"] and cur["cloud"] not in items:
             items.insert(0, cur["cloud"])
         self.cloud.addItems(items)
         self.cloud.setCurrentText(cur.get("cloud", ""))
@@ -207,11 +285,12 @@ class AgentSettingsDialog(QDialog):
         if not bulk:
             crow = QHBoxLayout()
             crow.addWidget(self.cloud, 1)
-            crow.addWidget(self._cmd_btn("목록 다시 읽기", "reload_devices", "그 PC의 실행기가 LD CLOUD 기기 목록을 다시 읽어요"))
+            crow.addWidget(self._cmd_btn("목록 다시 읽기", "reload_devices", "그 PC의 LD CLOUD가 기기 목록을 서버에서 한 번 새로 받아요.\n"
+                                         "이름을 바꾸면 저절로 반영되니 보통은 누르지 않아도 돼요"))
             form.addRow("열 클라우드", crow)
-            opens = ((agent.state.get("cfg") or {}).get("cloud") if agent else "") or ""
-            form.addRow("", muted(f"실행기가 지금 여는 클라우드: {opens.split(' #')[0] or '(아직 없음)'}  "
-                                  "— 작업장 LD클라우드 칸에는 이 값이 보여요"))
+            self.opens_label = muted("")
+            self._show_opens(agent, names)
+            form.addRow("", self.opens_label)
         wrow = QHBoxLayout()
         wrow.addWidget(self.wait)
         wrow.addWidget(muted("재시작한 뒤 다시 열 때까지 기다리는 시간"))
@@ -352,8 +431,36 @@ class AgentSettingsDialog(QDialog):
         b.setEnabled(self.agent is not None)
         return b
 
+    def _show_opens(self, agent: Agent | None, names: dict) -> None:
+        opens = now_cloud(((agent.state.get("cfg") or {}).get("cloud") if agent else "") or "", names)
+        self.opens_label.setText(f"실행기가 지금 여는 클라우드: {_split_cloud(opens)[0] or '(아직 없음)'}  "
+                                 "— 작업장 LD클라우드 칸에는 이 값이 보여요")
+
+    def live(self, page) -> None:
+        """창이 열려 있는 동안 PC 조종 화면이 새로 읽을 때마다: 바뀐 클라우드 이름과 [목록 다시 읽기] 결과."""
+        update_cloud_combo(self.cloud, page.all_devices(), page.cloud_names)
+        self._show_opens(page.agents.get(self.pc.id), page.cloud_names)
+        if self.reload_id is not None:
+            cmd = next((c for c in page.commands.get(self.pc.id, []) if c["id"] == self.reload_id), None)
+            if cmd and cmd["status"] not in ("queued", "running"):
+                self.reload_id = None
+                self.cmd_msg.setText(cmd.get("result") or COMMAND_STATUS.get(cmd["status"], ""))
+
+    def _reload_list(self) -> None:
+        self.cmd_msg.setText("그 PC에서 기기 목록을 새로 받는 중이에요. 끝나면 위 목록이 저절로 바뀌어요.")
+
+        def ok(cid):
+            self.reload_id = cid
+
+        def fail(e):
+            self.cmd_msg.setText(f"명령을 못 보냈어요: {e}")
+        bg().run(self.repo, lambda: self.repo.send_command(self.pc.id, "reload_devices", ""), ok, fail)
+
     def _send(self, kind: str, arg: str = "") -> None:
         if self.agent is None:
+            return
+        if kind == "reload_devices":
+            self._reload_list()
             return
         if kind == "amp_find":
             self._amp_cid = None
@@ -489,9 +596,10 @@ class CloudAssignDialog(QDialog):
 
     NONE = "(정하지 않음)"
 
-    def __init__(self, repo, pcs: list, agents: dict, devices: list, parent=None):
+    def __init__(self, repo, pcs: list, agents: dict, devices: list, parent=None, names: dict | None = None):
         super().__init__(parent)
         self.repo, self.pcs = repo, pcs
+        names = names or {}
         self.setWindowTitle("컴퓨터별 클라우드 정하기")
         self.resize(px(860), px(720))
         hint = QLabel("컴퓨터마다 LD 클라우드를 고르세요. 그 클라우드를 여는 실행기가 켜지면 자동으로 그 컴퓨터에 연결되고,\n"
@@ -518,15 +626,16 @@ class CloudAssignDialog(QDialog):
             self.table.setItem(r, 0, _item(str(pc.no), True))
             self.table.setItem(r, 1, _item(pc.name))
             ag = agents.get(pc.id)
-            now = ((ag.state.get("cfg") or {}).get("cloud") or "") if ag else ""
+            now = now_cloud((ag.state.get("cfg") or {}).get("cloud"), names) if ag else ""
             it = _item(now.split(" #")[0] if now else ("(실행기 없음)" if ag is None else "(정해지지 않음)"))
             if not now:
                 it.setForeground(QColor(T("muted")))
             self.table.setItem(r, 2, it)
-            cur = (pc.agent_settings or {}).get("cloud") or now
+            cur = now_cloud((pc.agent_settings or {}).get("cloud"), names) or now
             why = ""
             if not cur:
                 cur, why = suggest_cloud(pc, devices, used)
+                cur = now_cloud(cur, names)
                 if cur:
                     used.add(cloud_id(cur))
             c = QComboBox()
@@ -566,6 +675,19 @@ class CloudAssignDialog(QDialog):
         if hasattr(self, "combos"):
             self.table.verticalHeader().setDefaultSectionSize(zoom_rows(self.nav, 40))
             fit_columns(self.table, mins={3: 290}, caps={2: 260})
+
+    def live(self, page) -> None:
+        """창이 열려 있는 동안 이름이 바뀌면 바로 새 이름으로 (고른 것은 그대로)."""
+        names, devices = page.cloud_names, page.all_devices()
+        for r, pc in enumerate(self.pcs):
+            update_cloud_combo(self.combos[pc.id], devices, names)
+            self.before[pc.id] = now_cloud(self.before[pc.id], names)   # 이름만 바뀐 것은 '바꿈'으로 보지 않게
+            ag = page.agents.get(pc.id)
+            now = now_cloud((ag.state.get("cfg") or {}).get("cloud"), names) if ag else ""
+            it = self.table.item(r, 2)
+            if now and it.text() != now.split(" #")[0]:
+                it.setText(now.split(" #")[0])
+                it.setForeground(QColor(T("ink")))
 
     def value(self) -> dict:
         return {pid: c.currentData() or "" for pid, c in self.combos.items()}
@@ -830,6 +952,8 @@ class AgentsTab(QWidget):
         self.timer.timeout.connect(self._tick_async)
         self._ticking = False
         self._tick_again = False
+        self.cloud_names: dict[str, str] = {}   # 기기 번호 → 지금 이름
+        self._live_dialog = None                # 열려 있는 설정 창 (새로 읽을 때마다 이름을 고쳐 줌)
 
     # ---------------------------------------------------------------- 데이터
     def showEvent(self, e) -> None:
@@ -897,6 +1021,7 @@ class AgentsTab(QWidget):
 
     def _show_tick(self, tick) -> None:
         agents, cmds = tick
+        self.cloud_names = latest_names(agents)
         mine = {p.id for p in self.pcs}
         self.agents = {a.pc_id: a for a in agents if a.pc_id in mine}
         tid = getattr(self.repo, "team_id", None)
@@ -912,6 +1037,8 @@ class AgentsTab(QWidget):
         for c in cmds:
             self.commands.setdefault(c["pc_id"], []).append(c)
         self._render()
+        if self._live_dialog is not None:
+            self._live_dialog.live(self)
 
     # ---------------------------------------------------------------- 표
     def _render(self) -> None:
@@ -1221,19 +1348,28 @@ class AgentsTab(QWidget):
         if errors:
             QMessageBox.warning(self, "일부 못 함", "\n".join(errors[:15]))
 
-    def _all_devices(self) -> list:
+    def all_devices(self) -> list:
+        """고를 수 있는 클라우드 (기기 번호마다 하나, 지금 이름으로)."""
         devs = set()
         for a in list(self.agents.values()) + list(self.pending):
-            devs.update(d for d in a.devices if d and not d.startswith("("))
+            devs.update(now_cloud(d, self.cloud_names) for d in a.devices if d and not d.startswith(NO_NAME))
         return sorted(devs, key=cloud_sort_key)
 
+    def _exec_live(self, dlg) -> int:
+        """창을 띄우고, 떠 있는 동안 바뀐 클라우드 이름을 창에도 보여 준다."""
+        self._live_dialog = dlg
+        try:
+            return dlg.exec()
+        finally:
+            self._live_dialog = None
+
     def _clouds(self) -> None:
-        devs = self._all_devices()
+        devs = self.all_devices()
         if not devs:
             QMessageBox.information(self, "클라우드 정하기", "아직 LD 클라우드 목록이 없어요. 실행기가 하나라도 켜지면 목록이 올라와요.")
             return
-        dlg = CloudAssignDialog(self.repo, self.pcs, self.agents, devs, self)
-        if dlg.exec():
+        dlg = CloudAssignDialog(self.repo, self.pcs, self.agents, devs, self, names=self.cloud_names)
+        if self._exec_live(dlg):
             reload_async(self)
 
     def _bulk_settings(self) -> None:
@@ -1248,8 +1384,8 @@ class AgentsTab(QWidget):
 
     def _settings(self, pc) -> None:
         dlg = AgentSettingsDialog(self.repo, pc, self.agents.get(pc.id), self, all_pcs=self.pcs, linked=set(self.agents),
-                                  devices=self._all_devices())
-        if dlg.exec():
+                                  devices=self.all_devices(), names=self.cloud_names)
+        if self._exec_live(dlg):
             reload_async(self)
 
     # ---------------------------------------------------------------- 아래 칸
@@ -1283,6 +1419,14 @@ class AgentsTab(QWidget):
             self.log.setPlainText(text)
             self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
+    def _opens(self, ag: Agent) -> str:
+        """그 PC 실행기가 여는 클라우드의 지금 이름."""
+        return now_cloud((ag.state.get("cfg") or {}).get("cloud"), self.cloud_names).split(" #")[0].strip()
+
+    def _chosen(self, pc) -> str:
+        """이 컴퓨터에 정해 둔 클라우드의 지금 이름."""
+        return now_cloud((pc.agent_settings or {}).get("cloud"), self.cloud_names).split(" #")[0].strip()
+
     def _render_pending(self) -> None:
         linked_mode = hasattr(self, "show_linked") and self.show_linked.isChecked()
         show = self.repo.me.can("can_link_agent") and (bool(self.pending) or linked_mode)
@@ -1293,7 +1437,8 @@ class AgentsTab(QWidget):
             return
         taken = set(self.agents)
         # MAC·버전이 바뀌어도(예전 실행기가 업데이트되면) 줄을 다시 그린다
-        key = (tuple((a.user_id, a.pc_id, a.mac, a.version) for a in self.pending), tuple((p.id, p.mac) for p in self.pcs), tuple(sorted(taken)))
+        key = (tuple((a.user_id, a.pc_id, a.mac, a.version, self._opens(a)) for a in self.pending),
+               tuple((p.id, p.mac, self._chosen(p)) for p in self.pcs), tuple(sorted(taken)))
         if key != self._pending_key and self._picking():
             # 컴퓨터를 고르는 중(목록이 열려 있거나 그 칸을 누른 상태)이면 다 고를 때까지 새로 만들지 않는다
             return
@@ -1349,7 +1494,7 @@ class AgentsTab(QWidget):
                               "쓰지 않는 쪽은 [지우기]로 지우세요.")
             self.pend.setItem(r, 0, mc)
             self.pend.setItem(r, 1, _item(ag.version))
-            opens = _agent_cloud(ag)
+            opens = self._opens(ag)
             oc = _item(opens or "(정해지지 않음)")
             oc.setToolTip("그 PC 실행기가 여는 클라우드예요. [컴퓨터별 클라우드 정하기]에서 이 클라우드를 정해 둔 컴퓨터가 있으면 "
                           "자동으로 연결돼요.\n" + (self._why.get(ag.user_id) or ""))
@@ -1360,7 +1505,7 @@ class AgentsTab(QWidget):
             combo = QComboBox()
             combo.addItem("컴퓨터 고르기...", None)
             for p in self.pcs:
-                chosen_cloud = ((p.agent_settings or {}).get("cloud") or "").split(" #")[0]
+                chosen_cloud = self._chosen(p)
                 note = ("  (지금 연결)" if p.id == ag.pc_id else
                         "  (실행기 있음 → 바꾸기)" if p.id in taken else
                         "  (다른 MAC 고정)" if p.mac and p.mac not in ag.macs else "")
