@@ -8,20 +8,23 @@ from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRectF, 
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QWidget,
 )
 
 from .. import logsetup
 from ..db import RepoError
-from ..models import GAMES, PC, PROVIDERS, Account, Location, owner_rule_violation
+from ..models import GAMES, PC, PROVIDERS, Account, Location, place_violation
 from .common import (
-    GridDelegate, StatCard, T, badge, button, copy_text, label, muted, page_header, px, run_safely, style_table,
-    vline,
+    NO_USE, FlowLayout, GridDelegate, StatCard, T, badge, button, copy_text, game_colors, label, muted, page_header, px, run_safely,
+    style_table, use_chips, vline,
 )
 from .bg import bg
 from .dialogs import AccountDialog, CharacterDialog, PcDialog
-from .sheet import ACC_CHAR, ACCOUNT_COLUMNS, GROUP_END_ROLE, SheetNav, cap_widths, fill_account_cells
+from .sheet import (
+    ACC_CHAR, ACCOUNT_COLUMNS, GROUP_END_ROLE, ID_ROLE, USE_COL, CharClicks, SheetNav, cap_widths, fill_account_cells,
+    inline_apply, inline_target, inline_value, is_editing, usage_menu,
+)
 
 PC_FILTERS = ["모든 컴퓨터", "빈 자리가 있는 컴퓨터", "정지 계정이 있는 컴퓨터"]
 MIN_SLOTS = 2  # 컴퓨터마다 기본 자리 수 (이 밑으로는 줄일 수 없음)
@@ -74,6 +77,19 @@ class SheetDelegate(GridDelegate):
     def __init__(self, parent, on_commit):
         super().__init__(parent)
         self.on_commit = on_commit
+        self._char = False   # 지금 고치는 칸이 캐릭터 칸인지
+
+    def createEditor(self, parent, option, index):
+        ed = QLineEdit(parent)
+        ed.setFrame(False)
+        self._char = index.column() >= OFF
+        ed.installEventFilter(self)
+        return ed
+
+    def eventFilter(self, obj, ev) -> bool:
+        if self._char and isinstance(obj, QLineEdit) and self.parent().char_clicks.editor_press(self, obj, ev):
+            return True
+        return super().eventFilter(obj, ev)
 
     def paint(self, painter, option, index) -> None:
         if index.data(GAP_ROLE):
@@ -87,7 +103,10 @@ class SheetDelegate(GridDelegate):
         editor.selectAll()
 
     def setModelData(self, editor, model, index) -> None:
-        self.on_commit(index.row(), index.column(), editor.text())
+        if index.column() >= OFF:
+            self.parent().commit_char(index.data(ID_ROLE), index.column() - OFF, editor.text())
+        else:
+            self.on_commit(index.row(), index.column(), editor.text())
 
 
 class BlockTable(QTableWidget):
@@ -152,8 +171,8 @@ class WorkplaceTab(QWidget):
         stats = QHBoxLayout()
         stats.setSpacing(12)
         self.stat_pc = StatCard("컴퓨터")
-        self.stat_empty = StatCard("빈 자리", "accent")
-        self.stat_avail = StatCard("넣을 수 있는 계정", "success")
+        self.stat_empty = StatCard("빈 자리")
+        self.stat_avail = StatCard("넣을 수 있는 계정", "accent")   # 사용가능과 같은 파란색
         self.stat_ban = StatCard("모든 게임 정지", "danger")
         for s in (self.stat_pc, self.stat_empty, self.stat_avail, self.stat_ban):
             stats.addWidget(s)
@@ -193,7 +212,12 @@ class WorkplaceTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         style_table(self.table)
-        self.table.setItemDelegate(SheetDelegate(self.table, self._commit_pc_cell))
+        delegate = SheetDelegate(self.table, self._commit_pc_cell)
+        delegate.closeEditor.connect(lambda *_: QTimer.singleShot(0, self._show_held))
+        self.table.setItemDelegate(delegate)
+        self.table.commit_char = self._commit_char
+        self._held = None      # 칸을 고치는 동안 도착한 새 내용 (다 고친 뒤에 보여 줌)
+        self.pick_game = ""    # 빈 자리에 넣을 때 고른 용도 (다음 자리에서도 기억)
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.table.installEventFilter(self)  # Ctrl+C / Ctrl+V
         self.table.verticalHeader().setVisible(False)
@@ -206,10 +230,11 @@ class WorkplaceTab(QWidget):
         self.table.cellDoubleClicked.connect(self._cell_double_clicked)
         self.table.setMouseTracking(True)
         self.table.cellEntered.connect(lambda r, c: None if self.nav.drag else self.table.viewport().setCursor(
-            Qt.PointingHandCursor if (c - OFF) in ACC_CHAR else Qt.ArrowCursor))
+            Qt.PointingHandCursor if c - OFF == USE_COL and self._char_row(r) else Qt.ArrowCursor))
         self._row_map: list[tuple[int, int] | None] = []  # 줄 → (컴퓨터 id, 자리), 간격 줄은 None
         self.nav = SheetNav(self.table, "work_table_zoom", self._render_cards,
                             extra_css=" QTableWidget { border: none; background: transparent; }")
+        self.clicks = CharClicks(self.table, self._char_key, self._pick_char, self._edit_char, self._open_char)
         left.addWidget(self.table, 1)
         foot = QHBoxLayout()
         self.count_label = muted()
@@ -262,11 +287,20 @@ class WorkplaceTab(QWidget):
         seq, pcs, accs, names = data
         if seq != self._edit_seq or self._busy_ops:
             return   # 읽는 사이에 내가 또 바꿈 → 이 결과는 예전 것 (화면엔 이미 새 내용이 있음)
+        if is_editing(self.table):
+            self._held = data   # 입력하던 글자가 사라지지 않게 다 고친 뒤에 보여 준다
+            return
+        self._held = None
         self.pcs = pcs
         self.accs = {a.id: a for a in accs}
         if names is not None:
             self.worker_names = names
         self._redraw()
+
+    def _show_held(self) -> None:
+        data, self._held = self._held, None
+        if data is not None:
+            self.show_data(data)
 
     def _redraw(self) -> None:
         """가진 데이터로 화면만 다시 그리기 (서버 조회 없음)."""
@@ -285,6 +319,7 @@ class WorkplaceTab(QWidget):
 
     def games_changed(self) -> None:
         """게임 목록이 바뀌었을 때: 열과 패널을 다시 그린다."""
+        self.clicks.clear()
         self._render_cards()
         self._render_panel()
 
@@ -328,23 +363,32 @@ class WorkplaceTab(QWidget):
         bg().run(self.repo, lambda: fn(*args), ok, fail)
 
     # 서버 답을 기다리지 않고 화면부터 바꾸기
-    def _put_local(self, pc_id: int, slot: int, aid: int) -> None:
-        pc, acc = self._pc(pc_id), self.accs.get(aid)
-        if pc is None or acc is None or not (1 <= slot <= len(pc.slots)):
+    def _sync_locations(self, *aids) -> None:
+        """컴퓨터 자리 내용에 맞춰 그 계정들의 위치를 다시 계산한다."""
+        for aid in aids:
+            if aid in self.accs:
+                self.accs[aid].locations = [Location(p.id, p.no, p.name, i, p.uses[i - 1]) for p in self.pcs
+                                            for i, x in enumerate(p.slots, start=1) if x == aid]
+
+    def _put_local(self, pc_id: int, slot: int, aid: int, game: str) -> None:
+        pc = self._pc(pc_id)
+        if pc is None or aid not in self.accs or not (1 <= slot <= len(pc.slots)):
             return
-        if acc.location:
-            self._take_local(acc.location.pc_id, acc.location.slot)
-        pc.slots[slot - 1] = aid
-        acc.location = Location(pc.id, pc.no, pc.name, slot)
+        pc.slots[slot - 1], pc.uses[slot - 1] = aid, game
+        self._sync_locations(aid)
 
     def _take_local(self, pc_id: int, slot: int) -> None:
         pc = self._pc(pc_id)
         if pc is None or not (1 <= slot <= len(pc.slots)):
             return
         aid = pc.slots[slot - 1]
-        pc.slots[slot - 1] = None
-        if aid in self.accs:
-            self.accs[aid].location = None
+        pc.slots[slot - 1], pc.uses[slot - 1] = None, ""
+        self._sync_locations(aid)
+
+    def _swap_local(self, pc: PC, a: int, b: int) -> None:
+        for x in (pc.slots, pc.uses):
+            x[a - 1], x[b - 1] = x[b - 1], x[a - 1]
+        self._sync_locations(pc.slots[a - 1], pc.slots[b - 1])
 
     # ---------------------------------------------------------------- 목록
     def _visible_pcs(self) -> list[PC]:
@@ -380,6 +424,7 @@ class WorkplaceTab(QWidget):
         no_font.setPixelSize(px(22 * self.nav.zoom))
         show_pw = self.pw_btn.isChecked()
         can_edit = self._can_edit_pc()
+        can_char = self.repo.me.can("can_edit_account")
         ncols = t.columnCount()
         row_h = px(36 * self.nav.zoom)
         self._row_map = []
@@ -419,16 +464,19 @@ class WorkplaceTab(QWidget):
                 t.setItem(r, OFF - 1, slot_it)
                 acc = self.accs.get(aid) if aid else None
                 if acc:
-                    fill_account_cells(t, r, OFF, acc, show_pw, self.worker_names, bold, end)
+                    fill_account_cells(t, r, OFF, acc, show_pw, self.worker_names, bold, end, [pc.uses[i - 1]])
+                    for c in ACC_CHAR:   # 바로 고치기·복사는 "(대표 · 외 1)"을 뺀 진짜 값으로
+                        t.item(r, OFF + c).setData(REAL_ROLE, inline_value(acc, inline_target(c)))
                 else:
                     it = QTableWidgetItem("다른 담당자의 계정 사용 중" if aid else "비어 있음  ·  눌러서 계정 넣기")
                     it.setForeground(QColor(T("muted") if aid else T("accent_text")))
                     t.setItem(r, OFF, it)
                     t.setSpan(r, OFF, 1, len(ACCOUNT_COLUMNS))
-                # 바로 수정은 컴퓨터 정보 칸(EDIT_COLS)만
+                # 바로 수정은 컴퓨터 정보 칸(EDIT_COLS)과 캐릭터 칸만
                 for c in range(ncols):
                     it = t.item(r, c)
-                    if it and not (can_edit and i == 1 and c in EDIT_COLS):
+                    if it and not (can_edit and i == 1 and c in EDIT_COLS) \
+                            and not (can_char and acc and not acc.delete_requested and c - OFF in ACC_CHAR):
                         it.setFlags(it.flags() & ~Qt.ItemIsEditable)
                 r += 1
             blocks.append((start, r - 1))
@@ -465,12 +513,66 @@ class WorkplaceTab(QWidget):
         if c in PC_INFO_COLS:
             self.select_pc_cell(pc_id, c)
             return
-        if (c - OFF) in ACC_CHAR and aid in self.accs:
-            self.select_slot(pc_id, slot, c)
-            if CharacterDialog(self.repo, self.accs[aid], ACC_CHAR[c - OFF], self).exec():
-                self._after_change()
-            return
         self.select_slot(pc_id, slot, c)
+        if c - OFF == USE_COL and aid in self.accs:
+            self._use_menu(pc_id, slot).popup(self.table.viewport().mapToGlobal(
+                self.table.visualRect(self.table.model().index(r, c)).bottomLeft()))
+
+    # ---- 캐릭터 칸: 한 번 = 고르기, 두 번 = 바로 고치기, 세 번 = 캐릭터 창
+    def _char_row(self, r: int):
+        """그 줄의 (컴퓨터 id, 자리). 볼 수 있는 계정이 든 자리가 아니면 None."""
+        key = self._row_map[r] if 0 <= r < len(self._row_map) else None
+        pc = self._pc(key[0]) if key else None
+        return key if pc and key[1] <= len(pc.slots) and pc.slots[key[1] - 1] in self.accs else None
+
+    def _char_key(self, r: int, c: int):
+        return self._char_row(r) if c - OFF in ACC_CHAR else None
+
+    def _pick_char(self, r: int, c: int) -> None:
+        self.select_slot(*self._row_map[r], c)
+
+    def _edit_char(self, r: int, c: int) -> None:
+        it = self.table.item(r, c)
+        if it is not None and it.flags() & Qt.ItemIsEditable:
+            self.table.editItem(it)
+
+    def _open_char(self, r: int, c: int) -> None:
+        key = self._char_row(r)
+        if key is None or c - OFF not in ACC_CHAR:
+            return
+        acc = self.accs[self._pc(key[0]).slots[key[1] - 1]]
+        if CharacterDialog(self.repo, acc, ACC_CHAR[c - OFF], self).exec():
+            self._after_change()
+
+    def _commit_char(self, aid: int, col: int, text: str) -> None:
+        target = inline_target(col)
+        QTimer.singleShot(0, lambda: self._save_char(aid, target, text))   # 고치기 칸이 닫힌 뒤에
+
+    def _save_char(self, aid: int, target, text: str) -> None:
+        old = self.accs.get(aid)
+        q = inline_apply(old, target, text) if old and target else None
+        if q is None:
+            return
+        send = copy.deepcopy(q)          # 서버로 보낼 것 (지금 버전으로)
+        q.version = old.version + 1      # 서버가 저장하면 버전이 1 오름 → 연달아 고쳐도 충돌 안 나게 미리 맞춤
+        self.accs[aid] = q
+        self._redraw()
+        self._server("캐릭터 수정", self.repo.save_account, send)
+
+    # ---- 용도(게임)
+    def _use_menu(self, pc_id: int, slot: int):
+        acc = self.accs[self._pc(pc_id).slots[slot - 1]]
+        return usage_menu(self, acc, [x for x in acc.locations if (x.pc_id, x.slot) == (pc_id, slot)],
+                          lambda loc, g: self._set_use(pc_id, slot, acc.id, g))
+
+    def _set_use(self, pc_id: int, slot: int, aid: int, game: str) -> None:
+        pc = self._pc(pc_id)
+        if pc is None or slot > len(pc.slots) or pc.slots[slot - 1] != aid or pc.uses[slot - 1] == game:
+            return
+        old, pc.uses[slot - 1] = pc.uses[slot - 1], game
+        self._sync_locations(aid)
+        self._redraw()
+        self._server("용도 바꾸기", self.repo.set_slot_game, pc_id, slot, aid, old, game)
 
     def _row_of(self, pc_id: int, slot: int) -> int:
         return next((i for i, x in enumerate(self._row_map) if x == (pc_id, slot)), -1)
@@ -593,6 +695,9 @@ class WorkplaceTab(QWidget):
             self.panel_sub.setText("왼쪽 목록에서 자리를 누르세요.")
             for line in ("· 빈 자리를 누르면 넣을 수 있는 계정만 보여요.",
                          "· 계정이 든 자리를 누르면 정보와 빼기/옮기기가 나와요.",
+                         "· 같은 컴퓨터의 자리끼리는 [자리 바꾸기]로 서로 바꿀 수 있어요.",
+                         "· 용도 칸을 누르면 그 자리에서 쓸 게임을 바꿀 수 있어요.",
+                         "· 같은 계정도 용도가 다르면 같은 컴퓨터의 다른 자리에 또 넣을 수 있어요.",
                          "· 자리를 두 번 누르면 계정 수정 창이 열려요."):
                 t = QLabel(line)
                 t.setWordWrap(True)
@@ -604,10 +709,10 @@ class WorkplaceTab(QWidget):
         slot = self.selected[1]
         aid = pc.slots[slot - 1] if pc and slot <= len(pc.slots) else None
         self.panel_title.setText(f"{pc.no}번 컴퓨터 · {slot}자리")
-        self._pc_tools(pc)
+        self._pc_tools(pc, slot)
         if aid and aid in self.accs:
             self.panel_sub.setText(pc.name)
-            self._render_occupied(self.accs[aid])
+            self._render_occupied(self.accs[aid], pc, slot)
         elif aid:
             self.panel_sub.setText("다른 담당자의 계정이 들어 있어요.")
             t = QLabel("이 자리의 계정 정보는 볼 수 없어요. 빼거나 바꾸려면 관리자에게 요청하세요.")
@@ -615,7 +720,7 @@ class WorkplaceTab(QWidget):
             L.addWidget(t)
             L.addStretch(1)
         else:
-            self.panel_sub.setText("빈 자리예요. 넣을 계정을 고르세요.")
+            self.panel_sub.setText("빈 자리예요. 이 자리에서 쓸 용도와 넣을 계정을 고르세요.")
             self._render_picker()
 
     def swap_numbers(self, pc: PC) -> None:
@@ -638,8 +743,39 @@ class WorkplaceTab(QWidget):
         if run_safely(self, self.repo.swap_pc_numbers, pc.id, other.id):
             self._after_change()
 
-    def _pc_tools(self, pc: PC) -> None:
-        """패널 맨 위: 이 컴퓨터 수정, 자리 추가/삭제."""
+    def _swap_pairs(self, pc: PC, slot: int | None) -> list[tuple[int, int]]:
+        """서로 바꿀 수 있는 두 자리들. slot을 고른 상태면 그 자리가 들어간 것만.
+        둘 다 빈 자리이거나, 볼 수 없는 계정이 든 자리는 뺀다."""
+        ok = [i for i, aid in enumerate(pc.slots, start=1) if aid is None or aid in self.accs]
+        return [(i, j) for i in ok for j in ok
+                if i < j and slot in (None, i, j) and (pc.slots[i - 1] or pc.slots[j - 1])]
+
+    def _swap_button(self, pc: PC, slot: int | None):
+        """자리 서로 바꾸기: 하나뿐이면 바로 바꾸는 버튼, 여러 개면 고르는 버튼. 바꿀 게 없으면 None."""
+        pairs = self._swap_pairs(pc, slot)
+        if not pairs:
+            return None
+        tip = "두 자리의 계정을 서로 바꿔요 (용도도 같이). 한 번 더 누르면 원래대로 돌아와요.\n" \
+              "1자리 = A 로그인, 2자리 = B 로그인이라서 실행기의 A/B 로그인 계정도 같이 바뀌어요."
+        if len(pairs) == 1:
+            a, b = pairs[0]
+            return button(f"{a}자리 ↔ {b}자리 바꾸기", "", lambda: self.swap_slots(pc.id, a, b), tip)
+
+        def who(i: int) -> str:
+            acc = self.accs.get(pc.slots[i - 1])
+            return f"{acc.owner or '(명의자 없음)'} · {acc.login_id}".replace("&", "&&") if acc else "빈 자리"
+
+        b = button(f"{slot}자리를 다른 자리와 바꾸기" if slot else "자리 서로 바꾸기", "", None, tip)
+        m = QMenu(b)
+        for i, j in pairs:
+            other = j if i == slot else i
+            m.addAction(f"{other}자리와 바꾸기  ({who(other)})" if slot else f"{i}자리 ↔ {j}자리",
+                        lambda _=False, i=i, j=j: self.swap_slots(pc.id, i, j))   # _ = 메뉴가 넘기는 체크 여부
+        b.setMenu(m)
+        return b
+
+    def _pc_tools(self, pc: PC, slot: int | None = None) -> None:
+        """패널 맨 위: 이 컴퓨터 수정, 자리 추가/삭제, 자리 서로 바꾸기."""
         can_edit = self.repo.me.can("can_edit_pc")
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -652,6 +788,9 @@ class WorkplaceTab(QWidget):
                 row.addWidget(button("- 자리", "", lambda: self.change_slots(pc, -1), "맨 아래 자리를 없애요 (비어 있을 때만)"))
         row.addStretch(1)
         self.panel_lay.addLayout(row)
+        swap = self._swap_button(pc, slot)
+        if swap:
+            self.panel_lay.addWidget(swap)
         line = QFrame()
         line.setFixedHeight(1)
         line.setStyleSheet(f"background:{T('line')};")
@@ -668,20 +807,34 @@ class WorkplaceTab(QWidget):
         if copy is not None:
             grid.addWidget(button("복사", "ghost", lambda: copy_text(copy), "클립보드에 복사"), row, 2, Qt.AlignTop)
 
-    def _render_occupied(self, a: Account) -> None:
+    def _render_occupied(self, a: Account, pc: PC, slot: int) -> None:
         L = self.panel_lay
         top = QHBoxLayout()
         top.addWidget(label(a.owner or "(명의자 없음)", "title"))
         top.addWidget(badge(a.provider, "info"))
         top.addStretch(1)
         L.addLayout(top)
+        L.addWidget(muted("이 자리의 용도"))
+        taken = {x.game: f"{x.slot}자리에서 쓰고 있어요" for x in a.locations if (x.pc_id, x.slot) != (pc.id, slot)}
+        L.addWidget(use_chips(pc.uses[slot - 1], lambda g: self._set_use(pc.id, slot, a.id, g), taken))
+        # 계정 정보는 길어지면 이 안에서만 스크롤 (창이 작아도 용도와 아래 버튼은 항상 보이게)
+        info = QWidget()
+        info.setObjectName("panelInfo")
+        I = QVBoxLayout(info)
+        I.setContentsMargins(0, 0, px(6), 0)
+        I.setSpacing(px(10))
         bans = a.ban_labels()
         if bans:
-            br = QHBoxLayout()
+            chips = QWidget()
+            br = FlowLayout(chips, spacing=px(6))
             for lab in bans:
                 br.addWidget(badge(lab, "ban"))
-            br.addStretch(1)
-            L.addLayout(br)
+            I.addWidget(chips)
+        others = [x for x in a.locations if (x.pc_id, x.slot) != (pc.id, slot)]
+        if others:
+            t = muted("이 계정이 있는 다른 자리: " + ", ".join(f"{x.slot}자리({x.game or NO_USE})" for x in others))
+            t.setWordWrap(True)
+            I.addWidget(t)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
@@ -693,18 +846,29 @@ class WorkplaceTab(QWidget):
         for i, (k, v, c) in enumerate(rows):
             self._field(grid, i, k, v, c)
         grid.setColumnStretch(1, 1)
-        L.addLayout(grid)
-        L.addStretch(1)
+        I.addLayout(grid)
+        I.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea, QWidget#panelInfo { background: transparent; }")
+        scroll.setMinimumHeight(px(90))
+        scroll.setWidget(info)
+        L.addWidget(scroll, 1)
         can_edit = self.repo.me.can("can_edit_account")
         L.addWidget(button("계정 수정" if can_edit else "계정 정보 보기", "primary" if can_edit else "",
                            lambda: self.open_slot(*self.selected)))
         acts = QHBoxLayout()
-        acts.addWidget(button("다른 자리로 옮기기", "", lambda: self._move(a)), 1)
-        acts.addWidget(button("자리에서 빼기", "danger", lambda: self._unassign(a)), 1)
+        acts.addWidget(button("다른 자리로 옮기기", "", lambda: self._move(a, pc.id, slot)), 1)
+        acts.addWidget(button("자리에서 빼기", "danger", lambda: self._unassign(a, pc.id, slot)), 1)
         L.addLayout(acts)
 
     def _render_picker(self) -> None:
         L = self.panel_lay
+        if self.pick_game not in GAMES:
+            self.pick_game = ""
+        L.addWidget(use_chips(self.pick_game, self._choose_game))
         self.pick_search = QLineEdit()
         self.pick_search.setPlaceholderText("명의자, 아이디, 닉네임으로 찾기")
         self.pick_search.setClearButtonEnabled(True)
@@ -728,12 +892,25 @@ class WorkplaceTab(QWidget):
         self.pick_list.setWordWrap(True)
         self.pick_list.itemDoubleClicked.connect(lambda _: self._assign_selected())
         L.addWidget(self.pick_list, 1)
-        L.addWidget(button("이 자리에 넣기", "primary", self._assign_selected))
+        self.pick_btn = button(f"이 자리에 {self.pick_game} 용도로 넣기" if self.pick_game else "용도를 먼저 고르세요",
+                               "primary", self._assign_selected)
+        L.addWidget(self.pick_btn)
         self.pick_search.textChanged.connect(self._fill_picker)
         self.pick_provider.currentTextChanged.connect(self._fill_picker)
         self.pick_ban.currentTextChanged.connect(self._fill_picker)
         self.pick_show_blocked.toggled.connect(self._fill_picker)
         self._fill_picker()
+
+    def _choose_game(self, game: str) -> None:
+        """넣을 용도 고르기: 검색어와 필터는 그대로 두고 패널만 다시 그린다."""
+        keep = (self.pick_search.text(), self.pick_provider.currentIndex(), self.pick_ban.currentIndex(),
+                self.pick_show_blocked.isChecked())
+        self.pick_game = game
+        self._render_panel()
+        self.pick_search.setText(keep[0])
+        self.pick_provider.setCurrentIndex(keep[1])
+        self.pick_ban.setCurrentIndex(keep[2])
+        self.pick_show_blocked.setChecked(keep[3])
 
     def _fill_picker(self) -> None:
         self.pick_list.clear()
@@ -744,9 +921,14 @@ class WorkplaceTab(QWidget):
         all_accs = list(self.accs.values())
         target_pc = self.selected[0] if self.selected else None
         n = blocked = 0
-        for a in sorted(all_accs, key=lambda x: (x.owner, x.login_id)):
-            if not a.assignable:
+        game = self.pick_game
+        # 이 컴퓨터에 이미 있는 계정(다른 용도로 한 번 더 넣기)을 먼저, 그다음 명의자순
+        for a in sorted(all_accs, key=lambda x: (not x.locations, x.owner, x.login_id)):
+            if not a.usable:
                 continue
+            here = [x for x in a.locations if x.pc_id == target_pc]
+            if a.locations and (not game or not here or game in a.uses):
+                continue   # 다른 컴퓨터에 있거나, 이미 이 용도로 쓰는 계정
             if prov != "모든 유형" and a.provider != prov:
                 continue
             if q and q not in a.search_text():
@@ -755,8 +937,8 @@ class WorkplaceTab(QWidget):
                 continue
             if ban_mode >= 2 and a.ban(GAMES[ban_mode - 2]).active():
                 continue
-            why = owner_rule_violation(a, target_pc, all_accs) if target_pc else None
-            if why:
+            why = place_violation(a, game, target_pc, all_accs) if target_pc else None
+            if why and not here:
                 blocked += 1
                 if not show_blocked:
                     continue
@@ -764,7 +946,7 @@ class WorkplaceTab(QWidget):
             games = [GAMES[ban_mode - 2]] if ban_mode >= 2 else list(GAMES)
             it = QListWidgetItem()
             it.setData(Qt.UserRole, a.id)
-            card = self._pick_card(a, games, why)
+            card = self._pick_card(a, games, why, here)
             if why:
                 it.setFlags(Qt.NoItemFlags)  # 고를 수 없게
                 it.setToolTip(why)
@@ -773,7 +955,7 @@ class WorkplaceTab(QWidget):
             # 화면에 붙기 전이라 자동 크기가 작게 나오므로 줄 수로 높이를 직접 정한다
             f = QFont(self.font())
             f.setPixelSize(px(14))
-            lines = 1 + len(games) + (2 if why else 0)
+            lines = 1 + len(games) + (2 if why else 0) + (1 if here else 0)
             it.setSizeHint(QSize(0, lines * QFontMetrics(f).lineSpacing() + (lines - 1) * px(2) + px(24)))
             self.pick_list.addItem(it)
             self.pick_list.setItemWidget(it, card)
@@ -781,14 +963,15 @@ class WorkplaceTab(QWidget):
         if blocked:
             msg += f"  ·  명의자 규칙으로 제외 {blocked}개"
         self.pick_count.setText(msg)
-        self.pick_count.setToolTip("어느 자리에도 없고, 탈퇴하지 않았고, 명의자 규칙(같은 명의 최대 2개 · 같은 컴퓨터에만)에 맞는 계정")
+        self.pick_count.setToolTip("탈퇴하지 않았고, 명의자 규칙(같은 명의 최대 2개 · 같은 컴퓨터에만)에 맞는 계정\n"
+                                   "이미 이 컴퓨터에 있는 계정은 다른 용도를 고르면 맨 위에 나와요")
         if self.pick_list.count() == 0:
             it = QListWidgetItem("조건에 맞는 계정이 없어요")
             it.setFlags(Qt.NoItemFlags)
             self.pick_list.addItem(it)
 
-    def _pick_card(self, a: Account, games: list[str], why: str | None) -> QWidget:
-        """오른쪽 목록 한 칸.
+    def _pick_card(self, a: Account, games: list[str], why: str | None, here: list[Location] = ()) -> QWidget:
+        """오른쪽 목록 한 칸. here: 이 컴퓨터에서 이미 들어 있는 자리 (다른 용도로 한 번 더 넣는 경우)
         1줄: 명의자 [유형] 아이디
         2~3줄: ● 메랜: 대표캐릭터 / ● 플래닛: 대표캐릭터  (초록 = 그 게임에 쓸 수 있음, 빨강 = 정지)
         """
@@ -811,6 +994,10 @@ class WorkplaceTab(QWidget):
         lay.addWidget(rich(f"<span style='color:{ink}; font-weight:bold'>{owner}</span>&nbsp;&nbsp;"
                            f"<span style='color:{sub}'>[{html.escape(a.provider)}]</span>&nbsp;"
                            f"<span style='color:{ink}'>{html.escape(a.login_id)}</span>"))
+        if here:
+            uses = ", ".join(f"<span style='color:{game_colors(x.game)[0] if x.game else sub}; font-weight:bold'>"
+                             f"{x.slot}자리 {html.escape(x.game or NO_USE)}</span>" for x in here)
+            lay.addWidget(rich(f"<span style='color:{sub}'>이 컴퓨터에서 사용 중:</span> {uses}"))
         for g in games:
             banned = a.ban(g).active()
             dot = faint if why else (T("danger") if banned else T("success"))
@@ -849,33 +1036,68 @@ class WorkplaceTab(QWidget):
         if not aid or not self.selected:
             QMessageBox.information(self, "계정 선택", "넣을 계정을 목록에서 고르세요.")
             return
+        game = self.pick_game
+        if not game:
+            QMessageBox.information(self, "용도 고르기", "이 자리에서 쓸 용도(게임)를 먼저 고르세요.")
+            return
         pc_id, slot = self.selected
-        self._put_local(pc_id, slot, aid)
+        self._put_local(pc_id, slot, aid, game)
         self._redraw()
-        self._server("계정 넣기", self.repo.assign, pc_id, slot, aid)
+        self._server("계정 넣기", self.repo.assign, pc_id, slot, aid, game)
 
-    def _unassign(self, a: Account) -> None:
+    def _at(self, a: Account, pc_id: int, slot: int) -> Location | None:
+        return next((x for x in a.locations if (x.pc_id, x.slot) == (pc_id, slot)), None)
+
+    def _unassign(self, a: Account, pc_id: int, slot: int) -> None:
+        here = self._at(a, pc_id, slot)
+        if here is None:
+            return
+        rest = [x for x in a.locations if x is not here]
+        after = ("다른 자리는 그대로예요: " + ", ".join(f"{x.slot}자리({x.game or NO_USE})" for x in rest)) if rest \
+            else "계정은 '사용가능'으로 돌아가요."
         if QMessageBox.question(self, "자리에서 빼기",
-                                f"{a.location.text()}에서 {a.login_id} 계정을 뺄까요?\n계정은 '사용가능'으로 돌아가요.") \
-                == QMessageBox.Yes:
-            pc_id, slot = a.location.pc_id, a.location.slot
+                                f"{here.text()}에서 {a.login_id} 계정을 뺄까요?\n{after}") == QMessageBox.Yes:
             self._take_local(pc_id, slot)
             self._redraw()
-            self._server("자리에서 빼기", self.repo.unassign, pc_id, slot)
+            self._server("자리에서 빼기", self.repo.unassign, pc_id, slot, a.id, here.game)
 
-    def _move(self, a: Account) -> None:
-        empties = [(p, i) for p in self.pcs for i, x in enumerate(p.slots, start=1) if x is None]
+    def _move(self, a: Account, pc_id: int, slot: int) -> None:
+        here = self._at(a, pc_id, slot)
+        if here is None:
+            return
+        only = pc_id if len(a.locations) > 1 else None   # 다른 자리에도 있는 계정은 같은 컴퓨터 안에서만
+        empties = [(p, i) for p in self.pcs if only in (None, p.id) for i, x in enumerate(p.slots, start=1) if x is None]
         if not empties:
-            QMessageBox.information(self, "옮기기", "빈 자리가 없어요.")
+            QMessageBox.information(self, "옮기기", "이 계정은 이 컴퓨터의 다른 자리에도 있어서 이 컴퓨터 안에서만 옮길 수 있는데,\n"
+                                    "이 컴퓨터에 빈 자리가 없어요." if only else "빈 자리가 없어요.")
             return
         labels = [f"{p.no}번 컴퓨터 {i}자리  ({p.name})" for p, i in empties]
         choice, ok = QInputDialog.getItem(self, "다른 자리로 옮기기", f"{a.login_id} 계정을 옮길 자리", labels, 0, False)
         if ok:
             p, i = empties[labels.index(choice)]
-            self._put_local(p.id, i, a.id)
+            game = here.game
+            self._take_local(pc_id, slot)
+            self._put_local(p.id, i, a.id, game)
             self.selected = (p.id, i)
             self._redraw()
-            self._server("다른 자리로 옮기기", self.repo.move, a.id, p.id, i)
+            self._server("다른 자리로 옮기기", self.repo.move, a.id, p.id, i, pc_id, slot)
+
+    def swap_slots(self, pc_id: int, a: int, b: int) -> None:
+        """한 컴퓨터 안에서 두 자리를 서로 바꾼다. 고른 자리에 계정이 있었으면 그 계정을 따라 선택도 옮긴다."""
+        pc = self._pc(pc_id)
+        if pc is None or max(a, b) > len(pc.slots):
+            return
+        acc_a, acc_b = pc.slots[a - 1], pc.slots[b - 1]
+        game_a, game_b = pc.uses[a - 1], pc.uses[b - 1]
+        if acc_a is None and acc_b is None:
+            return
+        self._swap_local(pc, a, b)
+        if self.selected == (pc_id, a) and acc_a:
+            self.selected = (pc_id, b)
+        elif self.selected == (pc_id, b) and acc_b:
+            self.selected = (pc_id, a)
+        self._redraw()
+        self._server("자리 바꾸기", self.repo.swap_slots, pc_id, a, b, acc_a, acc_b, game_a, game_b)
 
     def change_slots(self, pc: PC, delta: int) -> None:
         """자리 추가(+1) / 맨 아래 자리 삭제(-1). 최소 MIN_SLOTS개."""

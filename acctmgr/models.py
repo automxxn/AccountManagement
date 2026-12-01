@@ -103,6 +103,7 @@ class Location:
     pc_no: int
     pc_name: str
     slot: int
+    game: str = ""   # 이 자리에서 쓰는 용도(게임), '' = 아직 안 정함
 
     def text(self) -> str:
         return f"{self.pc_no}번 컴퓨터 {self.slot}자리"
@@ -128,7 +129,30 @@ class Account:
     worker_id: str | None = None  # 담당 근무자 (클라우드)
     delete_requested_at: str = ""          # 근무자가 삭제 요청한 시각 (관리자 승인 대기)
     delete_requested_by: str | None = None
-    location: Location | None = None  # 조회 시 채워짐
+    # 조회 시 채워짐. 한 계정을 같은 컴퓨터의 여러 자리에 용도(게임)를 다르게 해서 넣을 수 있다.
+    locations: list[Location] = field(default_factory=list)
+
+    @property
+    def location(self) -> Location | None:
+        """대표 자리 (가장 앞 번호). 어디에도 없으면 None."""
+        return min(self.locations, key=lambda x: (x.pc_no, x.slot)) if self.locations else None
+
+    def location_text(self) -> str:
+        """'6번 컴퓨터 2자리', 여러 자리면 '6번 컴퓨터 1자리(메랜) · 3자리(어스)'"""
+        locs = sorted(self.locations, key=lambda x: (x.pc_no, x.slot))
+        if len(locs) <= 1:
+            return locs[0].text() if locs else ""
+        out, last = [], None
+        for x in locs:
+            use = f"({x.game or '용도 미정'})"
+            out.append((f"{x.slot}자리" if x.pc_no == last else x.text()) + use)
+            last = x.pc_no
+        return " · ".join(out)
+
+    @property
+    def uses(self) -> list[str]:
+        """들어 있는 자리들의 용도 (자리 순서, 안 정했으면 '')."""
+        return [x.game for x in sorted(self.locations, key=lambda x: (x.pc_no, x.slot))]
 
     def chars(self, game: str) -> list[Character]:
         """그 게임의 캐릭터 목록. 맨 앞이 대표 캐릭터."""
@@ -206,8 +230,12 @@ class Account:
     @property
     def assignable(self) -> bool:
         """빈 자리에 넣을 수 있는지: 자리에 없고, 탈퇴/인증불가/모든 게임 정지/삭제 요청이 아님."""
-        return (not self.location and not self.withdrawn and not self.auth_blocked
-                and not self.all_banned and not self.delete_requested)
+        return not self.locations and self.usable
+
+    @property
+    def usable(self) -> bool:
+        """자리에 넣어도 되는 상태인지 (이미 어떤 자리에 있는지는 안 따짐)."""
+        return not (self.withdrawn or self.auth_blocked or self.all_banned or self.delete_requested)
 
     @property
     def owner_key(self) -> str:
@@ -235,6 +263,7 @@ class PC:
     version: int = 0
     worker_id: str | None = None  # 담당 근무자 (클라우드)
     slots: list[int | None] = field(default_factory=list)  # 자리별 account id
+    uses: list[str] = field(default_factory=list)          # 자리별 용도(게임), slots와 같은 순서
     agent_settings: dict = field(default_factory=dict)  # LD CLOUD 실행기 설정 (클라우드)
     mac: str = ""          # 이 컴퓨터로 고정된 실행기 PC의 MAC ('' = 아직 안 정함)
 
@@ -326,6 +355,21 @@ def owner_rule_violation(acc: Account, target_pc_id: int, accounts: list[Account
             return (f"명의자 '{key}'의 계정이 이미 {a.location.pc_no}번 컴퓨터에 있어요. "
                     f"같은 명의 계정은 같은 컴퓨터에만 넣을 수 있어요.")
     return None
+
+
+def place_violation(acc: Account, game: str, target_pc_id: int, accounts: list[Account]) -> str | None:
+    """acc를 target_pc_id 컴퓨터에 game 용도로 (한 자리 더) 넣을 수 없는 이유. 괜찮으면 None.
+
+    같은 계정은 한 컴퓨터 안에서만, 용도가 서로 다를 때만 여러 자리에 넣을 수 있다.
+    """
+    for x in acc.locations:
+        if x.pc_id != target_pc_id:
+            return f"이 계정은 이미 {x.text()}에 있어요. 같은 계정은 한 컴퓨터에만 넣을 수 있어요."
+        if not x.game:
+            return f"먼저 {x.slot}자리의 용도를 정해 주세요."
+        if x.game == game:
+            return f"이미 {x.slot}자리에서 '{game}'(으)로 쓰고 있어요."
+    return owner_rule_violation(acc, target_pc_id, accounts)
 
 
 # ---------------------------------------------------------------- PC 실행기 (LD CLOUD 실행기)

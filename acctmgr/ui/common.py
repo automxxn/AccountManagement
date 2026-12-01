@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Property, QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPalette
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QVBoxLayout, QWidget,
@@ -16,7 +16,7 @@ THEMES = {
         "bg": "#F4F5F7", "surface": "#FFFFFF", "surface2": "#F7F8FA", "hover": "#F2F3F5", "pressed": "#E9EBEF",
         "line": "#E4E6EA", "grid": "#ECEEF1", "input_border": "#D0D5DD",
         "ink": "#1F2328", "ink2": "#3D4450", "muted": "#6B7280", "faint": "#9AA0A8",
-        "accent": "#2563EB", "accent_hover": "#1D4ED8", "accent_text": "#1D4ED8", "accent_soft": "#E8F0FE",
+        "accent": "#2563EB", "accent_hover": "#1D4ED8", "accent_text": "#0A45C2", "accent_soft": "#E8F0FE",
         "accent_soft2": "#F5F9FF", "accent_line": "#93B4F8", "disabled_accent": "#A9C0F5",
         "danger": "#B42318", "danger_soft": "#FEF3F2", "danger_line": "#F5B5B0",
         "success": "#1A7F37", "chip_on_bg": "#1F2328", "chip_on_fg": "#FFFFFF",
@@ -27,13 +27,13 @@ THEMES = {
         "check_border": "#8E97A5",
         "badge": {"ban": ("#FDECEC", "#B42318"), "info": ("#EEEFF1", "#3D4450"),
                   "worker": ("#F3EEFE", "#6D28D9")},
-        "status": {"사용가능": "#1A7F37", "사용중": "#1D4ED8", "탈퇴": "#B42318", "정지": "#B42318", "인증불가": "#B54708"},
+        "status": {"사용가능": "#0A45C2", "사용중": "#1A7F37", "탈퇴": "#B42318", "정지": "#B42318", "인증불가": "#B54708"},
     },
     "dark": {
         "bg": "#15171B", "surface": "#1E2127", "surface2": "#23272E", "hover": "#2A2F37", "pressed": "#323842",
         "line": "#2E333B", "grid": "#2A2E35", "input_border": "#3A404A",
         "ink": "#E6E8EB", "ink2": "#C3C8CF", "muted": "#98A0AB", "faint": "#6E7681",
-        "accent": "#3B82F6", "accent_hover": "#2563EB", "accent_text": "#7AA7FA", "accent_soft": "#1E2B45",
+        "accent": "#3B82F6", "accent_hover": "#2563EB", "accent_text": "#6CC4FF", "accent_soft": "#1E2B45",
         "accent_soft2": "#1B2436", "accent_line": "#3B5A92", "disabled_accent": "#2C3E63",
         "danger": "#F87171", "danger_soft": "#3A1F22", "danger_line": "#7F3A3A",
         "success": "#4ADE80", "chip_on_bg": "#E6E8EB", "chip_on_fg": "#15171B",
@@ -44,7 +44,7 @@ THEMES = {
         "check_border": "#8B94A1",
         "badge": {"ban": ("#3A1F22", "#F87171"), "info": ("#2A2F37", "#C3C8CF"),
                   "worker": ("#2E2546", "#C4B5FD")},
-        "status": {"사용가능": "#4ADE80", "사용중": "#7AA7FA", "탈퇴": "#F87171", "정지": "#F87171", "인증불가": "#FDB022"},
+        "status": {"사용가능": "#6CC4FF", "사용중": "#4ADE80", "탈퇴": "#F87171", "정지": "#F87171", "인증불가": "#FDB022"},
     },
 }
 
@@ -68,6 +68,28 @@ def scale() -> float:
 def px(n: float) -> int:
     """배율을 적용한 픽셀 크기."""
     return max(1, round(n * _state["scale"]))
+
+
+# 용도(게임) 표시 색 (바탕, 글자). 메랜·플래닛·어스는 고정, 나중에 추가한 게임은 남은 색을 차례로 쓴다.
+GAME_COLORS = {
+    "light": {"메랜": ("#C2410C", "#FFFFFF"), "플래닛": ("#6D28D9", "#FFFFFF"), "어스": ("#0F766E", "#FFFFFF")},
+    "dark": {"메랜": ("#FF9F43", "#1B1206"), "플래닛": ("#B794FF", "#160B2E"), "어스": ("#2DD4BF", "#04211E")},
+}
+MORE_COLORS = {
+    "light": [("#BE185D", "#FFFFFF"), ("#854D0E", "#FFFFFF"), ("#4D7C0F", "#FFFFFF"), ("#475569", "#FFFFFF")],
+    "dark": [("#FF7EB6", "#2B0717"), ("#FFE14D", "#221C00"), ("#BEF264", "#16210A"), ("#CBD5E1", "#0F172A")],
+}
+
+
+def game_colors(game: str) -> tuple[str, str]:
+    """그 게임의 (바탕색, 글자색)."""
+    from ..models import GAMES
+    fixed = GAME_COLORS[_state["theme"]]
+    if game in fixed:
+        return fixed[game]
+    more = MORE_COLORS[_state["theme"]]
+    extra = [g for g in GAMES if g not in fixed]
+    return more[extra.index(game) % len(more)] if game in extra else more[-1]
 
 
 def status_color(status: str) -> str:
@@ -425,6 +447,47 @@ class ToggleSwitch(QAbstractButton):
         p.drawEllipse(QRectF(x, 3, d, d))
 
 
+USES_ROLE = Qt.UserRole + 5   # 용도 칸: 게임 이름 목록 ('' = 아직 안 정함)
+NO_USE = "미정"
+
+
+def game_icon(game: str) -> QIcon:
+    """메뉴에 쓰는 게임 색 동그라미."""
+    n = px(12)
+    pm = QPixmap(n, n)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(game_colors(game)[0]))
+    p.drawEllipse(0, 0, n, n)
+    p.end()
+    return QIcon(pm)
+
+
+def use_chips(current: str, on_pick, taken: dict | None = None) -> QWidget:
+    """용도(게임) 고르기 단추들. 고른 것은 그 게임 색으로 채워진다. taken: {게임: 못 고르는 이유}"""
+    from ..models import GAMES
+    w = QWidget()
+    row = FlowLayout(w, spacing=px(6))
+    for g in GAMES:
+        why = (taken or {}).get(g)
+        b = button(g, "", None, why or f"이 자리를 {g} 용도로 써요")
+        bg, fg = game_colors(g)
+        on = g == current
+        if why:
+            b.setEnabled(False)
+        else:
+            b.setStyleSheet(f"QPushButton {{ border: 2px solid {bg}; border-radius: {px(8)}px; font-weight: bold; "
+                            f"padding: {px(5)}px {px(14)}px; "
+                            + (f"background: {bg}; color: {fg}; }}" if on else f"background: transparent; color: {bg}; }}"))
+        b.setProperty("game", g)
+        b.setProperty("on", on)
+        b.clicked.connect(lambda _=False, g=g: on_pick(g))
+        row.addWidget(b)
+    return w
+
+
 class GridDelegate(QStyledItemDelegate):
     """표 칸 그리기: 칸 안쪽 좌우 여백, 세로(열) 구분선은 가늘게, 가로(행) 구분선은 굵게."""
 
@@ -432,8 +495,45 @@ class GridDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         s = super().sizeHint(option, index)
+        uses = index.data(USES_ROLE)
+        if uses:
+            s.setWidth(sum(self._pill_width(option.font, u) + px(4) for u in uses))
         s.setWidth(s.width() + 2 * px(self.PAD))
         return s
+
+    @staticmethod
+    def _pill_font(font) -> QFont:
+        f = QFont(font)
+        f.setBold(True)
+        return f
+
+    def _pill_width(self, font, text: str) -> int:
+        return QFontMetrics(self._pill_font(font)).horizontalAdvance(text or NO_USE) + px(18)
+
+    def _paint_uses(self, painter, rect, font, uses) -> None:
+        """용도(게임) 딱지: 게임마다 다른 색. 아직 안 정했으면 테두리만."""
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        f = self._pill_font(font)
+        painter.setFont(f)
+        h = min(rect.height() - px(8), QFontMetrics(f).height() + px(6))
+        x = rect.left()
+        for u in uses:
+            w = self._pill_width(font, u)
+            r = QRectF(x + 0.5, rect.center().y() - h / 2 + 0.5, w - 1, h)
+            if u:
+                bg, fg = game_colors(u)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(bg))
+            else:
+                fg = T("muted")
+                painter.setPen(QPen(QColor(T("input_border")), 1))
+                painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(r, h / 2, h / 2)
+            painter.setPen(QColor(fg))
+            painter.drawText(r, Qt.AlignCenter, u or NO_USE)
+            x += w + px(4)
+        painter.restore()
 
     def paint(self, painter, option, index) -> None:
         r = option.rect
@@ -444,13 +544,22 @@ class GridDelegate(QStyledItemDelegate):
         opt.state &= ~QStyle.State_HasFocus
         pad = px(self.PAD)
         opt.rect = r.adjusted(pad, 0, -pad, 0)
-        super().paint(painter, opt, index)
+        uses = index.data(USES_ROLE)
+        if uses:
+            self._paint_uses(painter, opt.rect, opt.font, uses)
+        else:
+            super().paint(painter, opt, index)
         painter.save()
         painter.fillRect(r.right(), r.top(), 1, r.height(), QColor(T("col_line")))
         if index.data(Qt.UserRole + 1):  # 묶음(컴퓨터)의 마지막 줄 → 더 굵고 진하게
             painter.fillRect(r.left(), r.bottom() - 2, r.width(), 3, QColor(T("group_line")))
         else:
             painter.fillRect(r.left(), r.bottom() - 1, r.width(), 2, QColor(T("row_line")))
+        clicks = getattr(self.parent(), "char_clicks", None)
+        if clicks is not None and clicks.is_picked(index.row(), index.column()):   # 고른 캐릭터 칸
+            painter.setPen(QPen(QColor(T("accent_text")), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(r.adjusted(1, 1, -2, -3))
         painter.restore()
 
 

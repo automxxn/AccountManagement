@@ -366,7 +366,7 @@ class AccountDialog(QDialog):
         if not self.can_save:
             lay.addWidget(muted("수정 권한이 없어서 보기만 할 수 있어요. (비번 보기/복사는 돼요)"))
         if a.location:
-            lay.addWidget(muted(f"현재 위치: {a.location.text()}"))
+            lay.addWidget(muted(f"현재 위치: {a.location_text()}"))
         cols = QHBoxLayout()
         cols.setSpacing(24)
         left = QWidget()
@@ -426,7 +426,7 @@ class AccountDialog(QDialog):
         if (a.withdrawn or a.auth_blocked) and a.location:
             what = "탈퇴" if a.withdrawn else "인증불가"
             if QMessageBox.question(self, f"{what} 처리",
-                                    f"이 계정은 {a.location.text()}에 들어 있어요. {what}로 바꾸면 자리에서 빠져요. 계속할까요?") \
+                                    f"이 계정은 {a.location_text()}에 들어 있어요. {what}로 바꾸면 자리에서 빠져요. 계속할까요?") \
                     != QMessageBox.Yes:
                 return
         try:

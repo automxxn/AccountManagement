@@ -252,12 +252,12 @@ def read_work(ws, accs: dict[tuple[str, str], Account], report: ImportReport):
     return list(pcs.values()), links
 
 
-def snapshot(repo) -> tuple[list[Account], list[PC], list[tuple[int, int, int]]]:
+def snapshot(repo) -> tuple[list[Account], list[PC], list[tuple[int, int, int, str]]]:
     """저장소의 현재 데이터를 bulk_import에 넣을 수 있는 모양으로 꺼낸다 (로컬 → 클라우드 올리기용)."""
     accounts = repo.list_accounts()
     index = {a.id: i for i, a in enumerate(accounts)}
     pcs = repo.list_pcs()
-    links = [(p.no, slot, index[aid]) for p in pcs for slot, aid in enumerate(p.slots, start=1)
+    links = [(p.no, slot, index[aid], p.uses[slot - 1]) for p in pcs for slot, aid in enumerate(p.slots, start=1)
              if aid in index]
     return accounts, pcs, links
 

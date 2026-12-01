@@ -507,11 +507,12 @@ class CloudRepository:
                               anydesk_id=r["anydesk_id"], anydesk_pw=self._dec(r["anydesk_pw"]), vpn=r["vpn"],
                               ld_cloud=r["ld_cloud"], slot_count=r["slot_count"], note=r["note"],
                               version=r["version"], worker_id=r["worker_id"], slots=[None] * r["slot_count"],
-                              agent_settings=r.get("agent_settings") or {}, mac=r.get("mac") or "")
-        for r in self._get("assignments", {"select": "pc_id,slot,account_id"}):
+                              uses=[""] * r["slot_count"], agent_settings=r.get("agent_settings") or {}, mac=r.get("mac") or "")
+        for r in self._get("assignments", {"select": "pc_id,slot,account_id,game"}):
             p = pcs.get(r["pc_id"])
             if p and 1 <= r["slot"] <= len(p.slots):
                 p.slots[r["slot"] - 1] = r["account_id"]
+                p.uses[r["slot"] - 1] = r.get("game") or ""
         return list(pcs.values())
 
     def list_accounts(self) -> list[Account]:
@@ -530,10 +531,10 @@ class CloudRepository:
                 delete_requested_by=r.get("delete_requested_by"),
                 characters=[Character(c["game"], c["nickname"], c["level_job"], c["id"]) for c in chars])
         pcs = {r["id"]: r for r in self._get("pcs", {"select": "id,no,name", **self._team_filter()})}
-        for r in self._get("assignments", {"select": "pc_id,slot,account_id"}):
+        for r in self._get("assignments", {"select": "pc_id,slot,account_id,game"}):
             a, p = accs.get(r["account_id"]), pcs.get(r["pc_id"])
             if a and p:
-                a.location = Location(p["id"], p["no"], p["name"], r["slot"])
+                a.locations.append(Location(p["id"], p["no"], p["name"], r["slot"], r.get("game") or ""))
         return list(accs.values())
 
     def get_account(self, account_id: int) -> Account | None:
@@ -603,14 +604,30 @@ class CloudRepository:
     def swap_pc_numbers(self, a_id: int, b_id: int) -> None:
         self._rpc("swap_pc_numbers", {"p_a": a_id, "p_b": b_id})
 
-    def assign(self, pc_id: int, slot: int, account_id: int) -> None:
-        self._rpc("assign_account", {"p_pc": pc_id, "p_slot": slot, "p_account": account_id})
+    def assign(self, pc_id: int, slot: int, account_id: int, game: str = "") -> None:
+        """game: 이 자리에서 쓸 용도. 이미 같은 컴퓨터에 있는 계정도 다른 용도면 한 자리 더 넣을 수 있다."""
+        self._rpc("assign_account", {"p_pc": pc_id, "p_slot": slot, "p_account": account_id, "p_game": game})
 
-    def unassign(self, pc_id: int, slot: int) -> None:
-        self._rpc("unassign_slot", {"p_pc": pc_id, "p_slot": slot})
+    def set_slot_game(self, pc_id: int, slot: int, account_id: int, old: str, game: str) -> None:
+        """자리의 용도(게임) 바꾸기. old: 화면에 보이던 용도 (그 사이 달라졌으면 서버가 거절)."""
+        self._rpc("set_slot_game", {"p_pc": pc_id, "p_slot": slot, "p_account": account_id, "p_old": old, "p_game": game})
 
-    def move(self, account_id: int, to_pc_id: int, to_slot: int) -> None:
-        self._rpc("move_account", {"p_account": account_id, "p_pc": to_pc_id, "p_slot": to_slot})
+    def unassign(self, pc_id: int, slot: int, account_id: int | None = None, game: str | None = None) -> None:
+        """account_id, game: 빼려는 계정과 용도 (그 사이 자리가 바뀌었으면 서버가 거절)."""
+        self._rpc("unassign_slot", {"p_pc": pc_id, "p_slot": slot, "p_account": account_id, "p_game": game})
+
+    def move(self, account_id: int, to_pc_id: int, to_slot: int, from_pc: int | None = None,
+             from_slot: int | None = None) -> None:
+        """from_pc, from_slot: 지금 자리 (한 계정이 여러 자리에 있을 수 있어서)."""
+        self._rpc("move_account", {"p_account": account_id, "p_pc": to_pc_id, "p_slot": to_slot,
+                                   "p_from_pc": from_pc, "p_from_slot": from_slot})
+
+    def swap_slots(self, pc_id: int, a: int, b: int, acc_a: int | None, acc_b: int | None,
+                   game_a: str = "", game_b: str = "") -> None:
+        """한 컴퓨터 안에서 두 자리를 서로 바꾼다 (용도도 계정을 따라감).
+        acc_*/game_*: 화면에 보이던 계정과 용도 (그 사이 달라졌으면 서버가 거절)."""
+        self._rpc("swap_slots", {"p_pc": pc_id, "p_a": a, "p_b": b, "p_acc_a": acc_a, "p_acc_b": acc_b,
+                                 "p_game_a": game_a, "p_game_b": game_b})
 
     def save_profile(self, p: Profile) -> None:
         self._rpc("save_profile", {"p": {
@@ -624,11 +641,12 @@ class CloudRepository:
             "teams": list(p.teams)}})
 
     def bulk_import(self, accounts: list[Account], pcs: list[PC], links: list[tuple[int, int, int]]) -> int:
-        """links: (pc_no, slot, accounts 리스트의 인덱스). 기존 데이터는 모두 지운다."""
+        """links: (pc_no, slot, accounts 리스트의 인덱스[, 용도]). 기존 데이터는 모두 지운다."""
         payload = {
             "accounts": [self._account_payload(a) for a in accounts],
             "pcs": [self._pc_payload(p) for p in pcs],
-            "links": [{"pc_no": no, "slot": slot, "acc": idx} for no, slot, idx in links],
+            "links": [{"pc_no": no, "slot": slot, "acc": idx, "game": (game or [""])[0]}
+                      for no, slot, idx, *game in links],
         }
         return int(self._rpc("import_data", {"p_team": self.team_id, "p": payload}) or 0)
 

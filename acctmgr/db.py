@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .models import (
-    DEFAULT_GAMES, PC, Account, Ban, Character, Location, Profile, norm_login, owner_rule_violation,
+    DEFAULT_GAMES, PC, Account, Ban, Character, Location, Profile, norm_login, place_violation,
 )
 
 
@@ -70,9 +70,11 @@ CREATE TABLE IF NOT EXISTS pcs (
 CREATE TABLE IF NOT EXISTS assignments (
     pc_id       INTEGER NOT NULL REFERENCES pcs(id) ON DELETE CASCADE,
     slot        INTEGER NOT NULL,
-    account_id  INTEGER NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE,
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     assigned_at TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (pc_id, slot)
+    game        TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (pc_id, slot),
+    UNIQUE (account_id, game)
 );
 CREATE TABLE IF NOT EXISTS audit_log (
     id      INTEGER PRIMARY KEY,
@@ -134,6 +136,26 @@ class Repository:
             except sqlite3.OperationalError:
                 pass
         self.conn.commit()
+        self._upgrade_assignments()
+
+    def _upgrade_assignments(self) -> None:
+        """예전 DB: 자리 표에 용도(game)를 붙이고 '계정 하나 = 자리 하나' 제한을 푼다 (들어 있던 계정은 그대로)."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(assignments)")}
+        if "game" in cols:
+            return
+        new = SCHEMA.split("CREATE TABLE IF NOT EXISTS assignments (", 1)[1].split(");", 1)[0]
+        self.conn.execute("BEGIN")
+        try:
+            self.conn.execute("DROP TABLE IF EXISTS assignments_new")
+            self.conn.execute(f"CREATE TABLE assignments_new ({new})")
+            self.conn.execute("INSERT INTO assignments_new(pc_id, slot, account_id, assigned_at) "
+                              "SELECT pc_id, slot, account_id, assigned_at FROM assignments")
+            self.conn.execute("DROP TABLE assignments")
+            self.conn.execute("ALTER TABLE assignments_new RENAME TO assignments")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------------------ 기록
     def _log(self, action: str, detail: str = "") -> None:
@@ -166,11 +188,12 @@ class Repository:
             if a:
                 a.characters.append(Character(c["game"], c["nickname"], c["level_job"], c["id"]))
         for r in self.conn.execute(
-            "SELECT a.account_id, a.slot, p.id AS pc_id, p.no, p.name FROM assignments a JOIN pcs p ON p.id = a.pc_id"
+            "SELECT a.account_id, a.slot, a.game, p.id AS pc_id, p.no, p.name"
+            " FROM assignments a JOIN pcs p ON p.id = a.pc_id"
         ):
             a = accs.get(r["account_id"])
             if a:
-                a.location = Location(r["pc_id"], r["no"], r["name"], r["slot"])
+                a.locations.append(Location(r["pc_id"], r["no"], r["name"], r["slot"], r["game"]))
         return list(accs.values())
 
     def get_account(self, account_id: int) -> Account | None:
@@ -245,11 +268,13 @@ class Repository:
                 id=r["id"], no=r["no"], name=r["name"], remote_t=r["remote_t"], anydesk_id=r["anydesk_id"],
                 anydesk_pw=r["anydesk_pw"], vpn=r["vpn"], ld_cloud=r["ld_cloud"], slot_count=r["slot_count"],
                 note=r["note"], version=r["version"], slots=[None] * r["slot_count"],
+                uses=[""] * r["slot_count"],
             )
-        for r in self.conn.execute("SELECT pc_id, slot, account_id FROM assignments"):
+        for r in self.conn.execute("SELECT pc_id, slot, account_id, game FROM assignments"):
             p = pcs.get(r["pc_id"])
             if p and 1 <= r["slot"] <= len(p.slots):
                 p.slots[r["slot"] - 1] = r["account_id"]
+                p.uses[r["slot"] - 1] = r["game"]
         return list(pcs.values())
 
     def save_pc(self, pc: PC, log: bool = True) -> int:
@@ -319,7 +344,7 @@ class Repository:
         r = self.conn.execute("SELECT provider, login_id, owner FROM accounts WHERE id=?", (account_id,)).fetchone()
         return f"[{r['provider']}] {r['login_id']} ({r['owner']})" if r else f"계정#{account_id}"
 
-    def assign(self, pc_id: int, slot: int, account_id: int) -> None:
+    def assign(self, pc_id: int, slot: int, account_id: int, game: str = "") -> None:
         pc = self.conn.execute("SELECT slot_count FROM pcs WHERE id=?", (pc_id,)).fetchone()
         if not pc or not (1 <= slot <= pc["slot_count"]):
             raise RepoError("없는 자리예요. 새로고침 후 다시 시도하세요.")
@@ -331,48 +356,97 @@ class Repository:
         if acc["auth_blocked"]:
             raise RepoError("인증불가 계정은 넣을 수 없어요.")
         where = self.conn.execute("SELECT pc_id, slot FROM assignments WHERE account_id=?", (account_id,)).fetchone()
-        if where:
+        if where and not game:
             raise RepoError(f"이 계정은 이미 {self._pc_label(where['pc_id'], where['slot'])}에 들어 있어요.")
-        self._check_owner_rule(account_id, pc_id)
+        self._check_place(account_id, game, pc_id)
         try:
             with self.conn:
                 self.conn.execute(
-                    "INSERT INTO assignments(pc_id, slot, account_id, assigned_at) VALUES (?,?,?,?)",
-                    (pc_id, slot, account_id, _now()))
-                self._log("배정", f"{self._pc_label(pc_id, slot)} ← {self._acc_label(account_id)}")
+                    "INSERT INTO assignments(pc_id, slot, account_id, assigned_at, game) VALUES (?,?,?,?,?)",
+                    (pc_id, slot, account_id, _now(), game))
+                self._log("배정", f"{self._pc_label(pc_id, slot)} ← {self._acc_label(account_id)}"
+                                + (f" · {game}" if game else ""))
         except sqlite3.IntegrityError:
             raise RepoError("그 자리에 이미 다른 계정이 들어갔어요. 새로고침 후 다시 시도하세요.")
 
-    def _check_owner_rule(self, account_id: int, pc_id: int) -> None:
+    def _check_place(self, account_id: int, game: str, pc_id: int, moving: tuple | None = None) -> None:
+        """그 컴퓨터에 그 용도로 넣을 수 있는지. moving: 옮기는 중인 (컴퓨터, 자리)는 빼고 본다."""
         accs = self.list_accounts()
         acc = next((a for a in accs if a.id == account_id), None)
-        why = owner_rule_violation(acc, pc_id, accs) if acc else None
+        if acc:
+            acc.locations = [x for x in acc.locations if (x.pc_id, x.slot) != moving]
+        why = place_violation(acc, game, pc_id, accs) if acc else None
         if why:
             raise RepoError(why)
 
-    def unassign(self, pc_id: int, slot: int) -> None:
-        r = self.conn.execute("SELECT account_id FROM assignments WHERE pc_id=? AND slot=?", (pc_id, slot)).fetchone()
+    def set_slot_game(self, pc_id: int, slot: int, account_id: int, old: str, game: str) -> None:
+        """자리의 용도(게임) 바꾸기."""
+        r = self.conn.execute("SELECT account_id, game FROM assignments WHERE pc_id=? AND slot=?", (pc_id, slot)).fetchone()
+        if not r or r["account_id"] != account_id or r["game"] != (old or ""):
+            raise RepoError("그 사이에 자리의 계정이나 용도가 바뀌었어요. 새로고침 후 다시 시도하세요.")
+        if game == r["game"]:
+            return
+        rows = self.conn.execute("SELECT slot, game FROM assignments WHERE account_id=?", (account_id,)).fetchall()
+        if not game and len(rows) > 1:
+            raise RepoError("여러 자리에 넣은 계정은 용도를 비울 수 없어요.")
+        dup = next((x["slot"] for x in rows if x["game"] == game), None)
+        if dup:
+            raise RepoError(f"이 계정은 이미 {dup}자리에서 '{game}'(으)로 쓰고 있어요.")
+        with self.conn:
+            self.conn.execute("UPDATE assignments SET game=? WHERE pc_id=? AND slot=?", (game, pc_id, slot))
+            self._log("용도 변경", f"{self._pc_label(pc_id, slot)} {self._acc_label(account_id)}: "
+                                 f"{r['game'] or '미정'} → {game or '미정'}")
+
+    def unassign(self, pc_id: int, slot: int, account_id: int | None = None, game: str | None = None) -> None:
+        r = self.conn.execute("SELECT account_id, game FROM assignments WHERE pc_id=? AND slot=?", (pc_id, slot)).fetchone()
+        if (account_id is not None and (not r or r["account_id"] != account_id)) \
+                or (game is not None and (not r or r["game"] != game)):
+            raise RepoError("그 사이에 자리의 계정이 바뀌었어요. 새로고침 후 다시 시도하세요.")
         if not r:
             return
         with self.conn:
             self.conn.execute("DELETE FROM assignments WHERE pc_id=? AND slot=?", (pc_id, slot))
             self._log("빼기", f"{self._pc_label(pc_id, slot)} → {self._acc_label(r['account_id'])}")
 
-    def move(self, account_id: int, to_pc_id: int, to_slot: int) -> None:
-        src = self.conn.execute("SELECT pc_id, slot FROM assignments WHERE account_id=?", (account_id,)).fetchone()
-        if not src:
+    def move(self, account_id: int, to_pc_id: int, to_slot: int, from_pc: int | None = None,
+             from_slot: int | None = None) -> None:
+        rows = self.conn.execute("SELECT pc_id, slot, game FROM assignments WHERE account_id=?", (account_id,)).fetchall()
+        if not rows:
             raise RepoError("이 계정은 어느 자리에도 없어요.")
+        if from_pc is None and len(rows) > 1:
+            raise RepoError("이 계정은 여러 자리에 있어요. 옮길 자리를 정해 주세요.")
+        src = next((r for r in rows if from_pc is None or (r["pc_id"], r["slot"]) == (from_pc, from_slot)), None)
+        if not src:
+            raise RepoError("그 사이에 자리의 계정이 바뀌었어요. 새로고침 후 다시 시도하세요.")
         if self.conn.execute("SELECT 1 FROM assignments WHERE pc_id=? AND slot=?", (to_pc_id, to_slot)).fetchone():
             raise RepoError("옮길 자리에 이미 계정이 있어요.")
-        self._check_owner_rule(account_id, to_pc_id)
+        self._check_place(account_id, src["game"], to_pc_id, (src["pc_id"], src["slot"]))
         try:
             with self.conn:
-                self.conn.execute("UPDATE assignments SET pc_id=?, slot=?, assigned_at=? WHERE account_id=?",
-                                  (to_pc_id, to_slot, _now(), account_id))
+                self.conn.execute("UPDATE assignments SET pc_id=?, slot=?, assigned_at=? WHERE pc_id=? AND slot=?",
+                                  (to_pc_id, to_slot, _now(), src["pc_id"], src["slot"]))
                 self._log("옮기기", f"{self._acc_label(account_id)}: {self._pc_label(src['pc_id'], src['slot'])}"
                                    f" → {self._pc_label(to_pc_id, to_slot)}")
         except sqlite3.IntegrityError:
             raise RepoError("옮길 자리에 이미 계정이 있어요. 새로고침 후 다시 시도하세요.")
+
+    def swap_slots(self, pc_id: int, a: int, b: int, acc_a: int | None, acc_b: int | None,
+                   game_a: str = "", game_b: str = "") -> None:
+        """한 컴퓨터 안에서 두 자리를 서로 바꾼다 (한쪽이 비어 있어도 됨, 용도도 계정을 따라감)."""
+        pc = self.conn.execute("SELECT no, slot_count FROM pcs WHERE id=?", (pc_id,)).fetchone()
+        if not pc or a == b or min(a, b) < 1 or max(a, b) > pc["slot_count"]:
+            raise RepoError("없는 자리예요. 새로고침 후 다시 시도하세요.")
+        now = {r["slot"]: (r["account_id"], r["game"]) for r in
+               self.conn.execute("SELECT slot, account_id, game FROM assignments WHERE pc_id=?", (pc_id,))}
+        if (now.get(a, (None, "")), now.get(b, (None, ""))) != ((acc_a, game_a), (acc_b, game_b)):
+            raise RepoError("그 사이에 자리의 계정이 바뀌었어요. 새로고침 후 다시 시도하세요.")
+        if acc_a is None and acc_b is None:
+            raise RepoError("두 자리가 모두 비어 있어요.")
+        with self.conn:
+            for new, old in ((-a, a), (a, b), (b, -a)):   # -a = 잠깐 비켜 둘 번호
+                self.conn.execute("UPDATE assignments SET slot=? WHERE pc_id=? AND slot=?", (new, pc_id, old))
+            la, lb = (self._acc_label(x) if x else "빈 자리" for x in (acc_a, acc_b))
+            self._log("자리 바꾸기", f"{pc['no']}번 컴퓨터 {a}자리 ↔ {b}자리 (이제 {a}자리 = {lb}, {b}자리 = {la})")
 
     # ------------------------------------------------------------------ 기타
     def is_empty(self) -> bool:
@@ -418,8 +492,8 @@ class Repository:
     def grant_missing_keys(self) -> int:
         return 0
 
-    def bulk_import(self, accounts: list[Account], pcs: list[PC], links: list[tuple[int, int, int]]) -> int:
-        """기존 계정/컴퓨터/배정을 모두 지우고 새로 넣는다. links: (pc_no, slot, accounts 인덱스)"""
+    def bulk_import(self, accounts: list[Account], pcs: list[PC], links: list[tuple]) -> int:
+        """기존 계정/컴퓨터/배정을 모두 지우고 새로 넣는다. links: (pc_no, slot, accounts 인덱스[, 용도])"""
         with self.conn:
             for t in ("assignments", "characters", "accounts", "pcs"):
                 self.conn.execute(f"DELETE FROM {t}")
@@ -427,11 +501,11 @@ class Repository:
         pc_ids = {p.no: self.save_pc(_fresh(p), log=False) for p in pcs}
         n = 0
         with self.conn:
-            for no, slot, idx in links:
+            for no, slot, idx, *game in links:
                 if no in pc_ids:
                     cur = self.conn.execute(
-                        "INSERT OR IGNORE INTO assignments(pc_id, slot, account_id, assigned_at) VALUES (?,?,?,?)",
-                        (pc_ids[no], slot, ids[idx], _now()))
+                        "INSERT OR IGNORE INTO assignments(pc_id, slot, account_id, assigned_at, game) VALUES (?,?,?,?,?)",
+                        (pc_ids[no], slot, ids[idx], _now(), (game or [""])[0]))
                     n += cur.rowcount
             self._log("데이터 가져오기", f"계정 {len(accounts)}개, 컴퓨터 {len(pcs)}대, 배정 {n}건")
         return n
@@ -443,6 +517,6 @@ def _fresh(obj):
     o = copy.deepcopy(obj)
     o.id = None
     o.version = 0
-    if hasattr(o, "location"):
-        o.location = None
+    if hasattr(o, "locations"):
+        o.locations = []
     return o

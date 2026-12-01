@@ -146,6 +146,12 @@ create table if not exists public.assignments (
     assigned_at timestamptz not null default now(),
     primary key (pc_id, slot)
 );
+-- 자리마다 용도(게임). 한 계정을 같은 컴퓨터의 여러 자리에 용도를 다르게 해서 넣을 수 있다 ('' = 아직 안 정함)
+alter table public.assignments add column if not exists game text not null default '';
+alter table public.assignments drop constraint if exists assignments_account_id_key;
+create unique index if not exists assignments_account_game_idx on public.assignments(account_id, game);
+-- 삭제 요청 전에 있던 자리들: [{"pc": 1, "slot": 2, "game": "메랜"}] (delete_prev_pc/slot은 예전 요청용)
+alter table public.accounts add column if not exists delete_prev jsonb not null default '[]'::jsonb;
 
 create table if not exists public.audit_log (
     id        bigint generated always as identity primary key,
@@ -506,9 +512,9 @@ language plpgsql security definer set search_path = public as $$
 declare
     v_label text;
     v_team  bigint;
-    v_where record;
+    v_prev  jsonb;
 begin
-    select team_id into v_team from accounts where id = p_id;
+    select team_id into v_team from accounts where id = p_id for update;
     if not found then raise exception '없는 계정이에요. 새로고침하세요.'; end if;
     if not (can_see_account(p_id) and has_perm('delete_account')) then
         raise exception '이 계정을 삭제할 권한이 없어요.';
@@ -520,9 +526,10 @@ begin
         return;
     end if;
     -- 근무자: 삭제 요청으로 표시하고 자리에서 뺀다 (거절되면 비어 있을 때 원래 자리로 돌아감)
-    select pc_id, slot into v_where from assignments where account_id = p_id;
+    select coalesce(jsonb_agg(jsonb_build_object('pc', pc_id, 'slot', slot, 'game', game) order by slot), '[]'::jsonb)
+      into v_prev from assignments where account_id = p_id;
     update accounts set delete_requested_at = now(), delete_requested_by = auth.uid(),
-        delete_prev_pc = v_where.pc_id, delete_prev_slot = v_where.slot,
+        delete_prev = v_prev, delete_prev_pc = null, delete_prev_slot = null,
         version = version + 1, updated_at = now()
     where id = p_id;
     delete from assignments where account_id = p_id;
@@ -547,27 +554,37 @@ create or replace function public.reject_delete(p_id bigint) returns void
 language plpgsql security definer set search_path = public as $$
 declare
     v_acc  accounts%rowtype;
+    v_prev jsonb;
+    x      jsonb;
     v_back text := '';
 begin
-    select * into v_acc from accounts where id = p_id and delete_requested_at is not null;
+    select * into v_acc from accounts where id = p_id and delete_requested_at is not null for update;
     if not found then raise exception '삭제 요청이 없는 계정이에요. 새로고침하세요.'; end if;
     if not is_team_admin(v_acc.team_id) then raise exception '관리자만 할 수 있어요.'; end if;
     update accounts set delete_requested_at = null, delete_requested_by = null,
-        delete_prev_pc = null, delete_prev_slot = null, version = version + 1, updated_at = now()
+        delete_prev = '[]'::jsonb, delete_prev_pc = null, delete_prev_slot = null,
+        version = version + 1, updated_at = now()
     where id = p_id;
-    -- 원래 자리가 아직 비어 있으면 되돌려 놓는다
-    if v_acc.delete_prev_pc is not null
-       and exists (select 1 from pcs where id = v_acc.delete_prev_pc and team_id = v_acc.team_id
-                   and slot_count >= v_acc.delete_prev_slot)
-       and not exists (select 1 from assignments where pc_id = v_acc.delete_prev_pc and slot = v_acc.delete_prev_slot) then
-        begin
-            perform _check_owner_rule(p_id, v_acc.delete_prev_pc);
-            insert into assignments (pc_id, slot, account_id) values (v_acc.delete_prev_pc, v_acc.delete_prev_slot, p_id);
-            v_back := ' (원래 자리 ' || _pc_label(v_acc.delete_prev_pc, v_acc.delete_prev_slot) || '로 되돌림)';
-        exception when others then
-            v_back := ' (원래 자리로는 못 돌아감)';
-        end;
+    -- 원래 자리들이 아직 비어 있으면 되돌려 놓는다 (용도도 그대로)
+    v_prev := v_acc.delete_prev;
+    if jsonb_array_length(v_prev) = 0 and v_acc.delete_prev_pc is not null then   -- 예전 버전에서 요청한 것
+        v_prev := jsonb_build_array(jsonb_build_object('pc', v_acc.delete_prev_pc, 'slot', v_acc.delete_prev_slot, 'game', ''));
     end if;
+    for x in select * from jsonb_array_elements(v_prev) loop
+        if exists (select 1 from pcs where id = (x ->> 'pc')::bigint and team_id = v_acc.team_id
+                   and slot_count >= (x ->> 'slot')::integer)
+           and not exists (select 1 from assignments where pc_id = (x ->> 'pc')::bigint
+                           and slot = (x ->> 'slot')::integer) then
+            begin
+                perform _check_owner_rule(p_id, (x ->> 'pc')::bigint);
+                insert into assignments (pc_id, slot, account_id, game)
+                values ((x ->> 'pc')::bigint, (x ->> 'slot')::integer, p_id, coalesce(x ->> 'game', ''));
+                v_back := v_back || ' (원래 자리 ' || _pc_label((x ->> 'pc')::bigint, (x ->> 'slot')::integer) || '로 되돌림)';
+            exception when others then
+                v_back := v_back || ' (원래 자리로는 못 돌아감)';
+            end;
+        end if;
+    end loop;
     perform _log('삭제 거절', _acc_label(p_id) || v_back, v_acc.team_id);
 end $$;
 
@@ -683,7 +700,7 @@ begin
     if v_key is null then
         return;
     end if;
-    select count(*), min(s.pc_id) filter (where s.pc_id <> p_pc)
+    select count(distinct a.id), min(s.pc_id) filter (where s.pc_id <> p_pc)
       into v_cnt, v_other
       from assignments s join accounts a on a.id = s.account_id
      where a.id <> p_account and a.team_id = v_team and _owner_key(a.owner, a.contact) = v_key;
@@ -696,12 +713,26 @@ begin
     end if;
 end $$;
 
+-- 용도(게임)가 그 팀의 게임 목록에 있는지
+create or replace function public._check_game(p_team bigint, p_game text) returns void
+language plpgsql stable security definer set search_path = public as $$
+begin
+    if p_game <> '' and p_game not in ('메랜', '플래닛')
+       and not exists (select 1 from teams t, jsonb_array_elements_text(t.games) g where t.id = p_team and g = p_game) then
+        raise exception '게임 목록에 없는 용도예요: %', p_game;
+    end if;
+end $$;
+
 -- ============================================================ 배정
-create or replace function public.assign_account(p_pc bigint, p_slot integer, p_account bigint) returns void
-language plpgsql security definer set search_path = public as $$
+-- p_game: 이 자리에서 쓸 용도. 이미 자리에 있는 계정은 같은 컴퓨터에, 다른 용도로만 한 자리 더 넣을 수 있다.
+-- 예전 AM은 용도를 안 보낸다 → 예전처럼 자리에 없는 계정만.
+drop function if exists public.assign_account(bigint, integer, bigint);
+create or replace function public.assign_account(p_pc bigint, p_slot integer, p_account bigint, p_game text default '')
+returns void language plpgsql security definer set search_path = public as $$
 declare
-    v_pc  pcs%rowtype;
-    v_acc accounts%rowtype;
+    v_pc    pcs%rowtype;
+    v_acc   accounts%rowtype;
+    v_game  text := trim(coalesce(p_game, ''));
     v_where record;
 begin
     select * into v_pc from pcs where id = p_pc;
@@ -709,7 +740,7 @@ begin
         raise exception '없는 자리예요. 새로고침한 뒤 다시 시도하세요.';
     end if;
     if not owns_pc(p_pc) then raise exception '작업장을 볼 권한이 없어요.'; end if;
-    select * into v_acc from accounts where id = p_account;
+    select * into v_acc from accounts where id = p_account for update;   -- 같은 계정을 동시에 넣으면 한 명씩 차례로
     if not found then raise exception '없는 계정이에요. 새로고침한 뒤 다시 시도하세요.'; end if;
     if not can_see_account(p_account) or v_acc.team_id <> v_pc.team_id then
         raise exception '이 계정을 넣을 수 없어요. 새로고침하세요.';
@@ -717,25 +748,77 @@ begin
     if v_acc.withdrawn then raise exception '탈퇴한 계정은 넣을 수 없어요.'; end if;
     if v_acc.auth_blocked then raise exception '인증불가 계정은 넣을 수 없어요.'; end if;
     if v_acc.delete_requested_at is not null then raise exception '삭제 요청 중인 계정은 넣을 수 없어요.'; end if;
-    select pc_id, slot into v_where from assignments where account_id = p_account;
-    if found then
-        raise exception '이 계정은 이미 %에 들어 있어요.', _pc_label(v_where.pc_id, v_where.slot);
-    end if;
+    perform _check_game(v_pc.team_id, v_game);
+    for v_where in select pc_id, slot, game from assignments where account_id = p_account order by slot loop
+        if v_game = '' then
+            raise exception '이 계정은 이미 %에 들어 있어요.', _pc_label(v_where.pc_id, v_where.slot);
+        elsif v_where.pc_id <> p_pc then
+            raise exception '이 계정은 이미 %에 있어요. 같은 계정은 한 컴퓨터에만 넣을 수 있어요.',
+                _pc_label(v_where.pc_id, v_where.slot);
+        elsif v_where.game = '' then
+            raise exception '먼저 %의 용도를 정해 주세요.', _pc_label(v_where.pc_id, v_where.slot);
+        elsif v_where.game = v_game then
+            raise exception '이 계정은 이미 %에서 ''%''(으)로 쓰고 있어요.', _pc_label(v_where.pc_id, v_where.slot), v_game;
+        end if;
+    end loop;
     perform _check_owner_rule(p_account, p_pc);
     begin
-        insert into assignments (pc_id, slot, account_id) values (p_pc, p_slot, p_account);
+        insert into assignments (pc_id, slot, account_id, game) values (p_pc, p_slot, p_account, v_game);
     exception when unique_violation then
         raise exception '그 자리에 이미 다른 계정이 들어갔어요. 새로고침한 뒤 다시 시도하세요.';
     end;
-    perform _log('배정', _pc_label(p_pc, p_slot) || ' ← ' || _acc_label(p_account), v_pc.team_id);
+    perform _log('배정', _pc_label(p_pc, p_slot) || ' ← ' || _acc_label(p_account)
+                 || case when v_game = '' then '' else ' · ' || v_game end, v_pc.team_id);
 end $$;
 
-create or replace function public.unassign_slot(p_pc bigint, p_slot integer) returns void
-language plpgsql security definer set search_path = public as $$
-declare v_acc bigint;
+-- 자리의 용도(게임) 바꾸기. p_old: 화면에 보이던 용도 (그 사이에 달라졌으면 바꾸지 않는다)
+create or replace function public.set_slot_game(p_pc bigint, p_slot integer, p_account bigint, p_old text, p_game text)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+    v_team bigint;
+    v_game text := trim(coalesce(p_game, ''));
+    v_cur  record;
+    v_dup  integer;
 begin
     if not owns_pc(p_pc) then raise exception '작업장을 볼 권한이 없어요.'; end if;
-    select account_id into v_acc from assignments where pc_id = p_pc and slot = p_slot;
+    select team_id into v_team from accounts where id = p_account for update;
+    if not found or not can_see_account(p_account) then
+        raise exception '이 계정의 용도는 바꿀 수 없어요. 새로고침하세요.';
+    end if;
+    select account_id, game into v_cur from assignments where pc_id = p_pc and slot = p_slot for update;
+    if not found or v_cur.account_id <> p_account or v_cur.game <> coalesce(p_old, '') then
+        raise exception '그 사이에 자리의 계정이나 용도가 바뀌었어요. 새로고침한 뒤 다시 시도하세요.';
+    end if;
+    if v_game = v_cur.game then return; end if;
+    perform _check_game(v_team, v_game);
+    if v_game = '' and (select count(*) from assignments where account_id = p_account) > 1 then
+        raise exception '여러 자리에 넣은 계정은 용도를 비울 수 없어요.';
+    end if;
+    select slot into v_dup from assignments where account_id = p_account and game = v_game;
+    if found then
+        raise exception '이 계정은 이미 %자리에서 ''%''(으)로 쓰고 있어요.', v_dup, v_game;
+    end if;
+    update assignments set game = v_game where pc_id = p_pc and slot = p_slot;
+    perform _log('용도 변경', format('%s %s: %s → %s', _pc_label(p_pc, p_slot), _acc_label(p_account),
+        coalesce(nullif(v_cur.game, ''), '미정'), coalesce(nullif(v_game, ''), '미정')), v_team);
+end $$;
+
+-- p_account / p_game: 빼려는 계정과 용도 (그 사이 자리가 바뀌었으면 엉뚱한 자리를 빼지 않게 거절). 예전 AM은 안 보냄.
+drop function if exists public.unassign_slot(bigint, integer);
+drop function if exists public.unassign_slot(bigint, integer, bigint);
+create or replace function public.unassign_slot(p_pc bigint, p_slot integer, p_account bigint default null,
+                                                p_game text default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+    v_acc  bigint;
+    v_game text;
+begin
+    if not owns_pc(p_pc) then raise exception '작업장을 볼 권한이 없어요.'; end if;
+    select account_id, game into v_acc, v_game from assignments where pc_id = p_pc and slot = p_slot for update;
+    if (p_account is not null and v_acc is distinct from p_account)
+       or (p_game is not null and v_game is distinct from p_game) then
+        raise exception '그 사이에 자리의 계정이 바뀌었어요. 새로고침한 뒤 다시 시도하세요.';
+    end if;
     if v_acc is not null and not can_see_account(v_acc) then
         raise exception '이 계정은 뺄 수 없어요. 새로고침하세요.';
     end if;
@@ -745,14 +828,27 @@ begin
     end if;
 end $$;
 
-create or replace function public.move_account(p_account bigint, p_pc bigint, p_slot integer) returns void
-language plpgsql security definer set search_path = public as $$
+-- p_from_pc / p_from_slot: 옮길 자리 (한 계정이 여러 자리에 있을 수 있어서). 예전 AM은 안 보냄 → 한 자리에만 있을 때만.
+drop function if exists public.move_account(bigint, bigint, integer);
+create or replace function public.move_account(p_account bigint, p_pc bigint, p_slot integer,
+                                               p_from_pc bigint default null, p_from_slot integer default null)
+returns void language plpgsql security definer set search_path = public as $$
 declare
     v_src record;
     v_pc  pcs%rowtype;
+    v_n   integer;
 begin
-    select pc_id, slot into v_src from assignments where account_id = p_account;
-    if not found then raise exception '이 계정은 어느 자리에도 없어요.'; end if;
+    perform 1 from accounts where id = p_account for update;
+    select count(*) into v_n from assignments where account_id = p_account;
+    if v_n = 0 then raise exception '이 계정은 어느 자리에도 없어요.'; end if;
+    if p_from_pc is null and v_n > 1 then
+        raise exception '이 계정은 여러 자리에 있어요. AM을 새 버전으로 업데이트한 뒤 옮기세요.';
+    end if;
+    select pc_id, slot into v_src from assignments
+     where account_id = p_account and (p_from_pc is null or (pc_id = p_from_pc and slot = p_from_slot)) for update;
+    if not found then
+        raise exception '그 사이에 자리의 계정이 바뀌었어요. 새로고침한 뒤 다시 시도하세요.';
+    end if;
     if not (owns_pc(v_src.pc_id) and owns_pc(p_pc)) then raise exception '작업장을 볼 권한이 없어요.'; end if;
     if not can_see_account(p_account) then raise exception '이 계정은 옮길 수 없어요. 새로고침하세요.'; end if;
     select * into v_pc from pcs where id = p_pc;
@@ -760,14 +856,61 @@ begin
     if v_pc.team_id <> (select team_id from accounts where id = p_account) then
         raise exception '다른 팀 컴퓨터로는 옮길 수 없어요.';
     end if;
+    if v_n > 1 and v_src.pc_id <> p_pc then
+        raise exception '이 계정은 같은 컴퓨터의 다른 자리에도 있어요. 같은 계정은 한 컴퓨터에만 넣을 수 있어요.';
+    end if;
     perform _check_owner_rule(p_account, p_pc);
     begin
-        update assignments set pc_id = p_pc, slot = p_slot, assigned_at = now() where account_id = p_account;
+        update assignments set pc_id = p_pc, slot = p_slot, assigned_at = now()
+         where pc_id = v_src.pc_id and slot = v_src.slot;
     exception when unique_violation then
         raise exception '옮길 자리에 이미 계정이 있어요. 새로고침한 뒤 다시 시도하세요.';
     end;
     perform _log('옮기기', _acc_label(p_account) || ': ' || _pc_label(v_src.pc_id, v_src.slot) || ' → ' || _pc_label(p_pc, p_slot),
                  v_pc.team_id);
+end $$;
+
+-- 한 컴퓨터 안에서 두 자리를 서로 바꾸기 (한쪽이 비어 있어도 됨). 전부 되거나 전부 안 되거나 둘 중 하나.
+-- 용도는 계정을 따라간다. p_acc_* / p_game_*: 누른 사람 화면에 보이던 두 자리의 계정과 용도
+-- (빈 자리는 null / ''). 그 사이에 달라졌으면 바꾸지 않는다.
+drop function if exists public.swap_slots(bigint, integer, integer, bigint, bigint);
+create or replace function public.swap_slots(p_pc bigint, p_a integer, p_b integer, p_acc_a bigint, p_acc_b bigint,
+                                             p_game_a text, p_game_b text)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+    v_pc pcs%rowtype;
+    v_a  bigint;
+    v_b  bigint;
+    g_a  text;
+    g_b  text;
+begin
+    if not owns_pc(p_pc) then raise exception '작업장을 볼 권한이 없어요.'; end if;
+    select * into v_pc from pcs where id = p_pc for no key update;   -- 같은 컴퓨터를 동시에 바꾸면 한 명씩 차례로
+    if not found or p_a is null or p_b is null or p_a = p_b
+       or least(p_a, p_b) < 1 or greatest(p_a, p_b) > v_pc.slot_count then
+        raise exception '없는 자리예요. 새로고침한 뒤 다시 시도하세요.';
+    end if;
+    select account_id, game into v_a, g_a from assignments where pc_id = p_pc and slot = p_a for update;
+    select account_id, game into v_b, g_b from assignments where pc_id = p_pc and slot = p_b for update;
+    if v_a is distinct from p_acc_a or v_b is distinct from p_acc_b
+       or coalesce(g_a, '') <> coalesce(p_game_a, '') or coalesce(g_b, '') <> coalesce(p_game_b, '') then
+        raise exception '그 사이에 자리의 계정이 바뀌었어요. 새로고침한 뒤 다시 시도하세요.';
+    end if;
+    if v_a is null and v_b is null then raise exception '두 자리가 모두 비어 있어요.'; end if;
+    if (v_a is not null and not can_see_account(v_a)) or (v_b is not null and not can_see_account(v_b)) then
+        raise exception '이 자리의 계정은 옮길 수 없어요. 새로고침하세요.';
+    end if;
+    begin
+        update assignments set slot = -p_a where pc_id = p_pc and slot = p_a;   -- 잠깐 비켜 둘 번호
+        update assignments set slot = p_a where pc_id = p_pc and slot = p_b;
+        update assignments set slot = p_b where pc_id = p_pc and slot = -p_a;
+    exception when unique_violation then
+        raise exception '그 자리에 이미 다른 계정이 들어갔어요. 새로고침한 뒤 다시 시도하세요.';
+    end;
+    perform _log('자리 바꾸기', format('%s번 컴퓨터 %s자리 ↔ %s자리 (이제 %s자리 = %s, %s자리 = %s)',
+        v_pc.no, p_a, p_b,
+        p_a, case when v_b is null then '빈 자리' else _acc_label(v_b) end,
+        p_b, case when v_a is null then '빈 자리' else _acc_label(v_a) end), v_pc.team_id);
 end $$;
 
 -- ============================================================ 근무자 관리
@@ -1097,8 +1240,8 @@ begin
     end loop;
 
     for l in select * from jsonb_array_elements(p -> 'links') loop
-        insert into assignments (pc_id, slot, account_id)
-        select id, (l ->> 'slot')::integer, ids[(l ->> 'acc')::integer + 1]
+        insert into assignments (pc_id, slot, account_id, game)
+        select id, (l ->> 'slot')::integer, ids[(l ->> 'acc')::integer + 1], coalesce(l ->> 'game', '')
         from pcs where team_id = p_team and no = (l ->> 'pc_no')::integer
         on conflict do nothing;
         get diagnostics k = row_count;
@@ -1634,6 +1777,16 @@ $$;
 update public.agents a set team_id = p.team_id from public.pcs p
  where a.pc_id = p.id and a.team_id is distinct from p.team_id;
 
+-- 한 번만: 모든 팀의 게임 목록에 '어스' 넣기 (나중에 게임 종류 관리에서 빼면 다시 안 생김)
+alter table public.teams alter column games set default '["메랜","플래닛","어스"]'::jsonb;
+do $$
+begin
+    if not exists (select 1 from public.app_settings where key = 'game_earth_added') then
+        update public.teams set games = games || '["어스"]'::jsonb where not games @> '["어스"]'::jsonb;
+        insert into public.app_settings (key, value) values ('game_earth_added', '1');
+    end if;
+end $$;
+
 -- 한 번만: 작업장 LD클라우드 칸을 엑셀 값 대신 실행기가 여는 클라우드로 바꾼다
 do $$
 begin
@@ -1676,8 +1829,10 @@ grant execute on function
     public._shares_team(uuid), public._can_see_profile(uuid),
     public.save_account(jsonb), public.delete_account(bigint), public.approve_delete(bigint), public.reject_delete(bigint),
     public.save_pc(jsonb), public.delete_pc(bigint), public.swap_pc_numbers(bigint, bigint),
-    public.assign_account(bigint, integer, bigint), public.unassign_slot(bigint, integer),
-    public.move_account(bigint, bigint, integer),
+    public.assign_account(bigint, integer, bigint, text), public.unassign_slot(bigint, integer, bigint, text),
+    public.move_account(bigint, bigint, integer, bigint, integer),
+    public.swap_slots(bigint, integer, integer, bigint, bigint, text, text),
+    public.set_slot_game(bigint, integer, bigint, text, text),
     public.save_profile(jsonb), public.create_team(text, text, text, text), public.rename_team(bigint, text),
     public.delete_team(bigint), public.set_team_secret(bigint, text, text, text),
     public.register_key(text, text, text), public.grant_team_key(bigint, uuid, text, text),

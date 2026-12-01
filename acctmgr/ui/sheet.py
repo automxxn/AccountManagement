@@ -6,24 +6,30 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QFont
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QTableWidget, QTableWidgetItem
+import copy
+import time
 
-from ..models import GAMES, Account
-from .common import T, px, status_color
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemDelegate, QAbstractItemView, QApplication, QLineEdit, QMenu, QTableWidget, QTableWidgetItem,
+)
+
+from ..models import GAMES, Account, Character, Location
+from .common import NO_USE, T, USES_ROLE, game_icon, px, status_color
 from .connect import settings
 
 # 계정 정보 열은 게임 목록(GAMES)에 따라 달라진다. 다른 화면이 같은 객체를 보고 있으므로 내용만 바꾼다.
 ACCOUNT_COLUMNS: list[str] = []
-ACC_CHAR: dict[int, str] = {}   # 열 번호 → 게임 (닉/레벨직업 칸, 누르면 캐릭터 창)
+USE_COL = 1                     # 용도(게임) 열
+ACC_CHAR: dict[int, str] = {}   # 열 번호 → 게임 (닉/레벨직업 칸)
 ACC_BAN: dict[int, str] = {}    # 열 번호 → 게임 (정지 칸)
 ACC_WIDE: list[int] = []        # 너무 넓어지지 않게 자를 열
 
 
 def rebuild_columns() -> None:
-    """게임 목록이 바뀌면 다시 계산: 상태 … 메월코드 | 게임별 닉, 레벨/직업 | 게임별 정지 | 위치 | 비고"""
-    cols = ["상태", "명의자", "연락처", "유형", "아이디", "비밀번호", "메월코드"]
+    """게임 목록이 바뀌면 다시 계산: 상태, 용도, 명의자 … 메월코드 | 게임별 닉, 레벨/직업 | 게임별 정지 | 위치 | 비고"""
+    cols = ["상태", "용도", "명의자", "연락처", "유형", "아이디", "비밀번호", "메월코드"]
     ACC_CHAR.clear()
     ACC_BAN.clear()
     for g in GAMES:
@@ -51,6 +57,10 @@ def ban_text(ban) -> str:
     return f"정지 ~{ban.until}" if ban.until else "정지 (기한 없음)"
 
 
+CHAR_HELP = ("한 번 누르기: 칸 고르기\n두 번 누르기 또는 고른 칸을 한 번 더 누르기: 바로 수정 (대표 캐릭터)\n"
+             "세 번 누르기: 캐릭터 추가/수정/대표 변경 창")
+
+
 def _nick(cs) -> str:
     if not cs:
         return ""
@@ -61,24 +71,26 @@ def status_text(a: Account) -> str:
     return "삭제 요청" if a.delete_requested else a.status
 
 
-def account_values(a: Account, show_pw: bool, worker_names: dict) -> list[str]:
-    vals = ["● " + status_text(a), a.owner, a.contact, a.provider, a.login_id,
+def account_values(a: Account, show_pw: bool, worker_names: dict, uses: list[str]) -> list[str]:
+    vals = ["● " + status_text(a), " · ".join(u or NO_USE for u in uses), a.owner, a.contact, a.provider, a.login_id,
             a.password if show_pw else ("●" * 6 if a.password else ""), a.tag]
     for g in GAMES:
         cs = a.chars(g)
         vals += [_nick(cs), cs[0].lj if cs else ""]
     for g in GAMES:
         vals.append(ban_text(a.ban(g)))
-    vals += [a.location.text() if a.location else "", a.note.replace("\n", " / ")]
+    vals += [a.location_text(), a.note.replace("\n", " / ")]
     assert len(vals) == len(ACCOUNT_COLUMNS)
     return vals
 
 
 def fill_account_cells(table: QTableWidget, row: int, offset: int, a: Account, show_pw: bool,
-                       worker_names: dict, bold: QFont, extra_role: dict | None = None) -> None:
-    """row 줄의 offset 열부터 계정 정보를 채운다."""
+                       worker_names: dict, bold: QFont, extra_role: dict | None = None,
+                       uses: list[str] | None = None) -> None:
+    """row 줄의 offset 열부터 계정 정보를 채운다. uses: 용도 칸에 보일 게임들 (안 주면 그 계정의 모든 자리)."""
     unusable = a.withdrawn or a.auth_blocked or a.delete_requested
-    for i, v in enumerate(account_values(a, show_pw, worker_names)):
+    uses = a.uses if uses is None else uses
+    for i, v in enumerate(account_values(a, show_pw, worker_names, uses)):
         it = QTableWidgetItem(v)
         it.setData(ID_ROLE, a.id)
         for role, val in (extra_role or {}).items():
@@ -87,6 +99,9 @@ def fill_account_cells(table: QTableWidget, row: int, offset: int, a: Account, s
         if i == 0:
             color = T("danger") if a.delete_requested else status_color(a.status)
             it.setFont(bold)
+        elif i == USE_COL:
+            it.setData(USES_ROLE, list(uses))
+            it.setToolTip("눌러서 용도(게임) 바꾸기" if uses else "작업장 자리에 넣으면 용도를 정할 수 있어요")
         elif unusable:
             color = T("faint")
         elif i in ACC_BAN and v:
@@ -95,8 +110,10 @@ def fill_account_cells(table: QTableWidget, row: int, offset: int, a: Account, s
             cs = a.chars(ACC_CHAR[i])
             if len(cs) > 1:
                 color = T("accent_text")
+                if ACCOUNT_COLUMNS[i].endswith("닉"):
+                    it.setFont(bold)
             it.setToolTip("\n".join(("★ " if k == 0 else "   ") + ch.text() for k, ch in enumerate(cs))
-                          + ("\n\n눌러서 캐릭터 추가/수정/대표 변경" if cs else "눌러서 캐릭터 추가"))
+                          + ("\n\n" if cs else "") + CHAR_HELP)
         if color:
             it.setForeground(QColor(color))
         if a.withdrawn:
@@ -222,3 +239,174 @@ def cap_widths(table: QTableWidget, offset: int, zoom: float) -> None:
     table.resizeColumnsToContents()
     for c in ACC_WIDE:
         table.setColumnWidth(offset + c, min(table.columnWidth(offset + c) + 8, px(220 * zoom)))
+
+
+# ---------------------------------------------------------------- 칸 바로 고치기 (계정 화면과 작업장 공용)
+# 바로 고칠 수 있는 계정 정보 열 (열 이름 → 계정 필드). 캐릭터 칸(닉, 레벨/직업)도 바로 고침.
+INLINE_FIELDS = {"명의자": "owner", "연락처": "contact", "아이디": "login_id", "비밀번호": "password",
+                 "메월코드": "tag", "비고": "note"}
+
+
+def inline_target(col: int):
+    """그 열을 바로 고칠 수 있으면 ('field', 필드) 또는 ('nick'/'lj', 게임), 아니면 None."""
+    if not 0 <= col < len(ACCOUNT_COLUMNS):
+        return None
+    if col in ACC_CHAR:
+        return ("nick" if ACCOUNT_COLUMNS[col].endswith("닉") else "lj", ACC_CHAR[col])
+    name = ACCOUNT_COLUMNS[col]
+    return ("field", INLINE_FIELDS[name]) if name in INLINE_FIELDS else None
+
+
+def inline_value(a: Account, target) -> str:
+    kind, key = target
+    if kind == "field":
+        return getattr(a, key) or ""
+    cs = a.chars(key)
+    if not cs:
+        return ""
+    return cs[0].nickname if kind == "nick" else cs[0].level_job
+
+
+def inline_apply(a: Account, target, text: str) -> Account | None:
+    """고친 값을 넣은 새 계정 (바뀐 게 없으면 None). 캐릭터 칸은 대표 캐릭터를 고친다 (없으면 새로)."""
+    kind, key = target
+    text = text if (kind == "field" and key in ("password", "note")) else text.strip()
+    if inline_value(a, target) == text:
+        return None
+    q = copy.deepcopy(a)
+    if kind == "field":
+        setattr(q, key, text)
+        return q
+    cs = q.chars(key)
+    if cs:
+        if kind == "nick":
+            cs[0].nickname = text
+        else:
+            cs[0].level_job = text
+    else:
+        q.characters.append(Character(key, text if kind == "nick" else "", text if kind == "lj" else ""))
+    return q
+
+
+def is_editing(table: QTableWidget) -> bool:
+    """칸을 바로 고치는 중인지 (이때 표를 다시 그리면 입력하던 글자가 사라진다)."""
+    return any(not e.isHidden() for e in table.viewport().findChildren(QLineEdit))
+
+
+class CharClicks(QObject):
+    """캐릭터 칸 누르기: 한 번 = 칸 고르기, 고른 칸을 다시 누르거나 두 번 = 바로 고치기, 세 번 연속 = 캐릭터 창.
+
+    key(r, c): 캐릭터 칸이면 그 줄을 나타내는 값, 아니면 None (다른 칸은 원래대로 표가 처리)
+    on_pick / on_edit / on_open (r, c): 고르기 / 바로 고치기 / 캐릭터 창. on_edit은 고칠 수 있을 때만 True를 돌려준다.
+    """
+
+    def __init__(self, table: QTableWidget, key, on_pick, on_edit, on_open):
+        super().__init__(table)
+        self.table, self.key = table, key
+        self.on_pick, self.on_edit, self.on_open = on_pick, on_edit, on_open
+        self.picked = None          # (줄 key, 열)
+        self.n = 0                  # 같은 칸을 연달아 누른 횟수
+        self._last = (None, 0.0)    # 마지막으로 누른 칸, 시각
+        self._down = None           # 누르고 아직 안 뗀 칸
+        self._again = False         # 처음 누를 때 이미 골라져 있던 칸
+        self._edit_at = None        # 고치는 중인 칸
+        self._edit_time = 0.0
+        table.char_clicks = self    # 칸 그릴 때 테두리 표시용
+        table.viewport().installEventFilter(self)
+
+    def is_picked(self, r: int, c: int) -> bool:
+        return self.picked is not None and self.picked[1] == c and self.picked[0] == self.key(r, c)
+
+    def clear(self) -> None:
+        if self.picked is not None:
+            self.picked = None
+            self.table.viewport().update()
+
+    def _press(self, cell) -> int:
+        now, (last, at) = time.monotonic(), self._last
+        self.n = self.n + 1 if cell == last and now - at < QApplication.doubleClickInterval() / 1000 else 1
+        self._last = (cell, now)
+        return self.n
+
+    def _open(self, cell) -> None:
+        self.n, self._last = 0, (None, 0.0)
+        QTimer.singleShot(0, lambda: self.on_open(*cell))
+
+    def eventFilter(self, obj, ev) -> bool:
+        try:
+            return self._handle(ev)
+        except (RuntimeError, AttributeError):   # 창을 닫는 중에는 표가 먼저 없어질 수 있다
+            return False
+
+    def _handle(self, ev) -> bool:
+        t = ev.type()
+        if t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick) and ev.button() == Qt.LeftButton:
+            idx = self.table.indexAt(ev.position().toPoint())
+            cell = (idx.row(), idx.column())
+            if not idx.isValid() or self.key(*cell) is None:
+                self._down = None
+                self.n = 0
+                self.clear()
+                return False
+            if self._press(cell) == 1:
+                self._again = self.is_picked(*cell)
+            self._down = cell
+            return True
+        if self._down is None:
+            return False
+        if t == QEvent.MouseMove:
+            if not (ev.buttons() & Qt.LeftButton):   # 버튼 뗀 신호를 놓친 경우
+                self._down = None
+                return False
+            return True
+        if t == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
+            cell, self._down = self._down, None
+            idx = self.table.indexAt(ev.position().toPoint())
+            if (idx.row(), idx.column()) == cell:
+                self._click(cell)
+            return True
+        return False
+
+    def _click(self, cell) -> None:
+        if self.n >= 3:
+            self._open(cell)
+            return
+        if self.n == 1:
+            self.picked = (self.key(*cell), cell[1])
+            self.on_pick(*cell)
+            self.table.viewport().update()
+        if (self.n == 2 and not self._again) or (self.n == 1 and self._again):
+            self._edit_at, self._edit_time = cell, time.monotonic()
+            self.on_edit(*cell)
+
+    def editor_press(self, delegate, editor, ev) -> bool:
+        """고치는 글자 칸 위에서 누름: 세 번째 연속 누르기면 저장하지 않고 닫은 뒤 캐릭터 창을 연다.
+        글자를 이미 고쳤으면 창을 열지 않는다 (입력한 내용이 사라지지 않게)."""
+        if ev.type() not in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick) or ev.button() != Qt.LeftButton:
+            return False
+        cell = self._edit_at
+        n = self._press(cell)
+        if n >= 3 and not editor.isModified():
+            delegate.closeEditor.emit(editor, QAbstractItemDelegate.RevertModelCache)
+            self._open(cell)
+            return True
+        # 막 연 칸을 두 번째로 누른 것 → 전체 선택된 그대로 둔다
+        return n == 2 and time.monotonic() - self._edit_time < QApplication.doubleClickInterval() / 1000
+
+
+def usage_menu(parent, acc: Account, locs: list[Location], on_pick) -> QMenu:
+    """용도(게임) 고르기 메뉴. locs: 바꿀 수 있는 자리들 (여러 개면 자리별로 나눠 보여 줌). on_pick(자리, 게임)"""
+    m = QMenu(parent)
+    m.setAttribute(Qt.WA_DeleteOnClose)
+    for loc in sorted(locs, key=lambda x: (x.pc_no, x.slot)):
+        sub = m.addMenu(f"{loc.text()}  ({loc.game or NO_USE})") if len(locs) > 1 else m
+        other = {x.game: x.slot for x in acc.locations if (x.pc_id, x.slot) != (loc.pc_id, loc.slot)}
+        for g in GAMES:
+            a = sub.addAction(game_icon(g), g.replace("&", "&&") + (f"  ({other[g]}자리에서 사용 중)" if g in other else "")
+                              + ("  ✓" if g == loc.game else ""))
+            a.setEnabled(g not in other)
+            a.triggered.connect(lambda _=False, loc=loc, g=g: on_pick(loc, g))
+        if loc.game and not other:
+            sub.addSeparator()
+            sub.addAction("용도 비우기").triggered.connect(lambda _=False, loc=loc: on_pick(loc, ""))
+    return m

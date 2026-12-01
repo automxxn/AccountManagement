@@ -14,64 +14,22 @@ from PySide6.QtWidgets import (
 
 from ..db import Repository, RepoError
 from ..models import (
-    DEFAULT_GAMES, GAMES, Character, set_games, STATUS_AUTH, STATUS_AVAILABLE, STATUS_BANNED, STATUS_IN_USE, STATUS_WITHDRAWN, Account, norm_login,
+    DEFAULT_GAMES, GAMES, Location, set_games, STATUS_AUTH, STATUS_AVAILABLE, STATUS_BANNED, STATUS_IN_USE, STATUS_WITHDRAWN, Account, norm_login,
 )
 from .bg import bg, reload_async
 from .common import FlowLayout, GridDelegate, button, copy_text, group, muted, page_header, px, run_safely, style_table
 from .dialogs import AccountDialog, CharacterDialog
-from .sheet import ACC_CHAR, ACCOUNT_COLUMNS, ID_ROLE, SheetNav, cap_widths, fill_account_cells, rebuild_columns
+from .sheet import (
+    ACC_CHAR, ACCOUNT_COLUMNS, ID_ROLE, USE_COL, CharClicks, SheetNav, cap_widths, fill_account_cells, inline_apply,
+    inline_target, inline_value, is_editing, rebuild_columns, usage_menu,
+)
 
 COLUMNS = ACCOUNT_COLUMNS
-CHAR_COLS = ACC_CHAR     # 두 번 누르면 캐릭터 창
-
-# 한 번 눌러서 그 칸만 바로 고칠 수 있는 열 (열 이름 → 계정 필드). 캐릭터 칸(닉, 레벨/직업)도 바로 고침.
-INLINE_FIELDS = {"명의자": "owner", "연락처": "contact", "아이디": "login_id", "비밀번호": "password",
-                 "메월코드": "tag", "비고": "note"}
-
-
-def inline_target(col: int):
-    """그 열을 바로 고칠 수 있으면 ('field', 필드) 또는 ('nick'/'lj', 게임), 아니면 None."""
-    if not 0 <= col < len(ACCOUNT_COLUMNS):
-        return None
-    if col in ACC_CHAR:
-        return ("nick" if ACCOUNT_COLUMNS[col].endswith("닉") else "lj", ACC_CHAR[col])
-    name = ACCOUNT_COLUMNS[col]
-    return ("field", INLINE_FIELDS[name]) if name in INLINE_FIELDS else None
-
-
-def inline_value(a: Account, target) -> str:
-    kind, key = target
-    if kind == "field":
-        return getattr(a, key) or ""
-    cs = a.chars(key)
-    if not cs:
-        return ""
-    return cs[0].nickname if kind == "nick" else cs[0].level_job
-
-
-def inline_apply(a: Account, target, text: str) -> Account | None:
-    """고친 값을 넣은 새 계정 (바뀐 게 없으면 None). 캐릭터 칸은 대표 캐릭터를 고친다 (없으면 새로)."""
-    kind, key = target
-    text = text if (kind == "field" and key in ("password", "note")) else text.strip()
-    if inline_value(a, target) == text:
-        return None
-    q = copy.deepcopy(a)
-    if kind == "field":
-        setattr(q, key, text)
-        return q
-    cs = q.chars(key)
-    if cs:
-        if kind == "nick":
-            cs[0].nickname = text
-        else:
-            cs[0].level_job = text
-    else:
-        q.characters.append(Character(key, text if kind == "nick" else "", text if kind == "lj" else ""))
-    return q
-
+CHAR_COLS = ACC_CHAR     # 캐릭터 칸: 한 번 = 고르기, 두 번 = 바로 고치기, 세 번 = 캐릭터 창
 
 class InlineDelegate(GridDelegate):
-    """칸 바로 고치기. 고치는 칸을 곧바로 한 번 더 누르면(=두 번 클릭) 고치기를 그만두고 창을 연다."""
+    """칸 바로 고치기. 고치는 칸을 곧바로 한 번 더 누르면(=두 번 클릭) 고치기를 그만두고 창을 연다.
+    캐릭터 칸은 CharClicks가 따로 처리한다 (세 번 = 창)."""
 
     def __init__(self, tab):
         super().__init__(tab.table)
@@ -95,6 +53,8 @@ class InlineDelegate(GridDelegate):
         self.tab._commit_cell(index.row(), index.column(), editor.text())
 
     def eventFilter(self, obj, ev) -> bool:
+        if isinstance(obj, QLineEdit) and self._index[1] in CHAR_COLS:
+            return self.tab.clicks.editor_press(self, obj, ev) or super().eventFilter(obj, ev)
         if isinstance(obj, QLineEdit) and ev.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)                 and time.monotonic() - self._opened < QApplication.doubleClickInterval() / 1000:
             r, c = self._index
             self.closeEditor.emit(obj, QAbstractItemDelegate.RevertModelCache)   # 저장하지 않고 닫기
@@ -219,7 +179,10 @@ class AccountsTab(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)   # 바로 고치기는 한 번 누를 때 직접 연다
 
         style_table(self.table)
-        self.table.setItemDelegate(InlineDelegate(self))
+        delegate = InlineDelegate(self)
+        delegate.closeEditor.connect(lambda *_: QTimer.singleShot(0, self._show_held))
+        self.table.setItemDelegate(delegate)
+        self._held = None      # 칸을 고치는 동안 도착한 새 내용 (다 고친 뒤에 보여 줌)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(px(36))
         self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)  # 처음엔 상태순(사용중 → 사용가능 → 정지 → 탈퇴)
@@ -236,6 +199,7 @@ class AccountsTab(QWidget):
             lambda r, c: None if self.nav.drag else
             self.table.viewport().setCursor(Qt.IBeamCursor if self._can_inline(c) else Qt.ArrowCursor))
         self.nav = SheetNav(self.table, "table_zoom", self._render)  # Ctrl+휠 = 표 크기, 휠 누르고 끌기 = 이동
+        self.clicks = CharClicks(self.table, self._char_key, self._pick_char, self._edit_char, self._open_dialog)
 
         # 아래 줄: 창이 좁으면 [표시 개수·표 크기] 덩어리와 버튼 덩어리가 두 줄로 나뉨 (잘리지 않게)
         brow = FlowLayout(spacing=px(10))
@@ -291,6 +255,7 @@ class AccountsTab(QWidget):
 
     def games_changed(self) -> None:
         """게임 목록이 바뀌었을 때: 필터 버튼과 표 열을 다시 만든다."""
+        self.clicks.clear()
         self._build_filters()
         if self.accs:
             self.show_data((self.accs, None))   # 받아 둔 데이터로 다시 그리기 (새 내용은 뒤에서 읽음)
@@ -337,6 +302,10 @@ class AccountsTab(QWidget):
         accs, names = data[0], data[1]
         if len(data) > 2 and (data[2] != self._edit_seq or self._busy_ops):
             return   # 읽는 사이에 내가 또 고침 → 예전 결과 (화면엔 이미 새 내용이 있음)
+        if is_editing(self.table):
+            self._held = data   # 입력하던 글자가 사라지지 않게 다 고친 뒤에 보여 준다
+            return
+        self._held = None
         self.accs = accs
         if names is not None:
             self.worker_names = names
@@ -352,6 +321,11 @@ class AccountsTab(QWidget):
         for name, b in self.filter_btns.items():
             b.setText(f"{name} {n[name]}")
         self._render()
+
+    def _show_held(self) -> None:
+        data, self._held = self._held, None
+        if data is not None:
+            self.show_data(data)
 
     def _visible(self) -> list[Account]:
         idx = self.filter_group.checkedId()
@@ -378,7 +352,9 @@ class AccountsTab(QWidget):
         self.table.setSortingEnabled(True)
         cap_widths(self.table, 0, self.nav.zoom)
         self.tzoom_btn.setText(self.nav.label())
-        self.count_label.setText(f"{len(rows)}개 표시 · 칸을 한 번 누르면 그 칸만 바로 수정 (Enter = 저장, Esc = 취소) · 두 번 누르면 수정 창 (캐릭터 칸은 캐릭터 창)")
+        self.count_label.setText(f"{len(rows)}개 표시 · 칸: 한 번 = 바로 수정, 두 번 = 수정 창"
+                                 " · 캐릭터 칸: 한 번 = 고르기, 두 번 = 바로 수정, 세 번 = 캐릭터 창")
+        self.count_label.setToolTip("바로 수정할 때: Enter = 저장, Esc = 취소\n캐릭터 칸은 고른 칸을 한 번 더 눌러도 바로 수정돼요")
 
     # ---------------------------------------------------------------- 칸 바로 고치기
     def _row_account(self, r: int) -> Account | None:
@@ -389,8 +365,45 @@ class AccountsTab(QWidget):
     def _can_inline(self, c: int) -> bool:
         return self.repo.me.can("can_edit_account") and inline_target(c) is not None
 
+    def _char_key(self, r: int, c: int):
+        if c not in CHAR_COLS:
+            return None
+        it = self.table.item(r, 0)
+        return it.data(ID_ROLE) if it else None
+
+    def _pick_char(self, r: int, c: int) -> None:
+        self.table.setCurrentCell(r, c)
+
+    def _edit_char(self, r: int, c: int) -> None:
+        a = self._row_account(r)
+        it = self.table.item(r, c)
+        if self._can_inline(c) and a and not a.delete_requested and it is not None:
+            self.table.editItem(it)
+
+    def _use_menu(self, r: int):
+        """용도 칸을 눌렀을 때의 메뉴 (자리에 없거나 권한이 없으면 None)."""
+        a = self._row_account(r)
+        if a is None or not a.locations or not self.repo.me.can("can_view_workplace"):
+            return None
+        return usage_menu(self, a, a.locations, lambda loc, g: self._set_use(a.id, loc, g))
+
+    def _set_use(self, aid: int, loc: Location, game: str) -> None:
+        """자리의 용도 바꾸기: 화면은 바로, 서버 저장은 뒤에서."""
+        a = next((x for x in self.accs if x.id == aid), None)
+        cur = next((x for x in a.locations if (x.pc_id, x.slot) == (loc.pc_id, loc.slot)), None) if a else None
+        if cur is None or cur.game == game:
+            return
+        old, cur.game = cur.game, game
+        self._send(lambda: self.repo.set_slot_game(cur.pc_id, cur.slot, aid, old, game))
+
     def _cell_clicked(self, r: int, c: int) -> None:
-        """한 번 누르면 그 칸만 바로 고치기 (고칠 수 없는 칸은 그 줄만 골라짐)."""
+        """한 번 누르면 그 칸만 바로 고치기 (고칠 수 없는 칸은 그 줄만 골라짐). 용도 칸은 게임 고르기."""
+        if c == USE_COL:
+            m = self._use_menu(r)
+            if m:
+                m.popup(self.table.viewport().mapToGlobal(
+                    self.table.visualRect(self.table.model().index(r, c)).bottomLeft()))
+            return
         if not self._can_inline(c):
             return
         a = self._row_account(r)
@@ -427,6 +440,10 @@ class AccountsTab(QWidget):
         send = copy.deepcopy(q)            # 서버로 보낼 것 (지금 버전으로)
         q.version = old.version + 1        # 서버가 저장하면 버전이 1 오름 → 연달아 고쳐도 충돌 안 나게 미리 맞춤
         self.accs[i] = q
+        self._send(lambda: self.repo.save_account(send))
+
+    def _send(self, fn) -> None:
+        """바꾼 화면을 그리고 서버 저장은 뒤에서. 실패하면 알려 주고 서버 내용으로 되돌린다."""
         self._edit_seq += 1
         self._busy_ops += 1
         self.show_data((self.accs, None))
@@ -443,10 +460,10 @@ class AccountsTab(QWidget):
                                 + "\n\n서버에 저장되지 않아서 원래대로 되돌려요.")
             if not self._busy_ops:
                 reload_async(self)
-        bg().run(self.repo, lambda: self.repo.save_account(send), ok, fail)
+        bg().run(self.repo, fn, ok, fail)
 
     def _open_dialog(self, r: int, c: int) -> None:
-        """두 번 누르면: 캐릭터 칸은 캐릭터 창, 나머지는 계정 수정 창."""
+        """캐릭터 칸(세 번 누름)은 캐릭터 창, 나머지(두 번 누름)는 계정 수정 창."""
         a = self._row_account(r)
         if a is None:
             return
@@ -491,7 +508,7 @@ class AccountsTab(QWidget):
             return
         msg = f"[{a.provider}] {a.login_id} ({a.owner}) 계정을 삭제할까요?\n삭제하면 되돌릴 수 없어요."
         if a.location:
-            msg += f"\n{a.location.text()}에서도 빠져요."
+            msg += f"\n{a.location_text()}에서도 빠져요."
         msg += "\n\n그만 쓰는 계정이면 삭제 대신 '탈퇴'로 표시하는 방법도 있어요."
         if QMessageBox.question(self, "계정 삭제", msg) == QMessageBox.Yes:
             if run_safely(self, self.repo.delete_account, a.id):
