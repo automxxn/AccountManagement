@@ -46,7 +46,8 @@ class PasswordField(QWidget):
 
 
 class BanField(QWidget):
-    """[☐ 정지] [2027-06-14 15:30 ▾달력] [☐ 기한 없음]
+    """[☐ 정지] [2027-06-14 15:30 ▾달력] 까지 [☐ 기한 없음]
+    - 날짜는 정지가 풀리는 때. 이미 풀린 정지는 시트와 똑같이 정지가 아닌 것으로 보여 준다
     - ▾ 버튼: 달력에서 년/월/일 선택
     - 년·월·일·시·분 중 한 부분을 누르고 마우스 휠이나 ↑↓ 키로 하나씩 조절, 숫자 직접 입력도 가능
     """
@@ -56,18 +57,26 @@ class BanField(QWidget):
     def __init__(self, ban: Ban, parent=None):
         super().__init__(parent)
         self.original = ban
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        self.expired = ban.banned and not ban.active()   # 해제일이 지나서 이미 풀린 정지
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(px(4))
+        lay = QHBoxLayout()
         lay.setSpacing(px(8))
+        box.addLayout(lay)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        box.addWidget(self.hint)
         self.check = QCheckBox("정지")
-        self.check.setChecked(ban.banned)
+        self.check.setChecked(ban.active())
         self.until = QDateTimeEdit()
         self.until.setDisplayFormat(self.FMT)
         self.until.setCalendarPopup(True)
         self.until.setKeyboardTracking(True)
-        self.until.setToolTip("▾ 버튼: 달력에서 날짜 고르기 · 년/월/일/시/분을 누르고 휠이나 ↑↓로 조절 · 숫자 직접 입력")
+        self.until.setToolTip("정지가 풀리는 날짜와 시간 (정지된 날짜가 아니에요)\n"
+                              "▾ 버튼: 달력에서 날짜 고르기 · 년/월/일/시/분을 누르고 휠이나 ↑↓로 조절 · 숫자 직접 입력")
         self.until.calendarWidget().setGridVisible(True)
-        if ban.until:
+        if ban.until and not self.expired:
             u = ban.until_full()
             self.until.setDateTime(QDateTime.fromString(u, self.FMT))
         else:
@@ -78,8 +87,10 @@ class BanField(QWidget):
         self.no_limit.setChecked(ban.banned and not ban.until)
         self.check.toggled.connect(self._sync)
         self.no_limit.toggled.connect(self._sync)
+        self.until.dateTimeChanged.connect(self._sync)
         lay.addWidget(self.check)
         lay.addWidget(self.until, 1)
+        lay.addWidget(QLabel("까지"))
         lay.addWidget(self.no_limit)
         self._sync()
 
@@ -87,13 +98,29 @@ class BanField(QWidget):
         on = self.check.isChecked()
         self.no_limit.setEnabled(on)
         self.until.setEnabled(on and not self.no_limit.isChecked())
+        if self.past():
+            text, color = "이미 지난 날짜예요. 정지가 풀리는 날짜를 넣어 주세요.", T("danger")
+        elif self.expired and not on:
+            text, color = f"지난 정지: {self.original.until}에 풀렸어요", T("muted")
+        else:
+            text, color = "", ""
+        self.hint.setText(text)
+        self.hint.setStyleSheet(f"color: {color};" if color else "")
+        self.hint.setVisible(bool(text))
+
+    def past(self) -> bool:
+        """정지로 새로 넣은 해제일이 이미 지났는지 (저장해도 시트에 정지로 나오지 않는 값)."""
+        if not self.check.isChecked():
+            return False
+        v = self.value()
+        return not v.active() and (self.expired or v != self.original)  # 창을 연 사이에 풀린 건 괜찮음
 
     def value(self) -> Ban:
         if not self.check.isChecked():
-            return Ban(False, "")
+            return self.original if self.expired else Ban(False, "")  # 이미 풀린 기록은 그대로 둠
         if self.no_limit.isChecked():
             return Ban(True, "")
-        if self.original.until and self.until.dateTime() == self._start:
+        if self.original.until and not self.expired and self.until.dateTime() == self._start:
             return Ban(True, self.original.until)  # 손대지 않았으면 원래 값 그대로
         return Ban(True, self.until.dateTime().toString(self.FMT))
 
@@ -305,7 +332,8 @@ class AccountDialog(QDialog):
         self.withdrawn = QCheckBox("탈퇴한 계정 (자리에서 빠지고 배정할 수 없어요)")
         self.withdrawn.setChecked(a.withdrawn)
         self.note = QPlainTextEdit(a.note)
-        self.note.setFixedHeight(70)
+        self.note.setMinimumHeight(28)  # 정지 안내가 나오면 비고가 줄어서 창 높이는 그대로
+        self.note.setMaximumHeight(70)
         form.addRow(section("명의자"))
         form.addRow("이름", self.owner)
         form.addRow("연락처", self.contact)
@@ -364,6 +392,14 @@ class AccountDialog(QDialog):
 
     def _save(self) -> None:
         a = self.acc
+        for g, f in self.ban_fields.items():
+            if f.past():
+                QMessageBox.warning(self, "정지 날짜 확인",
+                                    f"{g}정지 날짜({f.value().until})가 이미 지났어요. 저장해도 정지로 표시되지 않아요.\n\n"
+                                    "정지된 날짜가 아니라 정지가 풀리는 날짜를 넣어 주세요.\n"
+                                    "언제 풀리는지 모르면 '기한 없음'을 체크하세요.")
+                f.until.setFocus()
+                return
         if self.worker:
             a.worker_id = self.worker.currentData()
         a.owner = self.owner.text()
