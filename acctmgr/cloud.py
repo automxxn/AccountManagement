@@ -490,7 +490,7 @@ class CloudRepository:
             "pl_banned": a.pl_ban.banned, "pl_until": a.pl_ban.until,
             "withdrawn": a.withdrawn, "note": a.note, "worker_id": a.worker_id or "",
             "auth_blocked": a.auth_blocked, "other_bans": json.loads(bans_to_json(a.extra_bans)),
-            "characters": [{"game": c.game, "nickname": c.nickname, "level_job": c.level_job}
+            "characters": [{"id": c.id, "game": c.game, "nickname": c.nickname, "level_job": c.level_job}
                            for c in a.characters if c.text()],
         }
 
@@ -607,6 +607,24 @@ class CloudRepository:
     def assign(self, pc_id: int, slot: int, account_id: int, game: str = "") -> None:
         """game: 이 자리에서 쓸 용도. 이미 같은 컴퓨터에 있는 계정도 다른 용도면 한 자리 더 넣을 수 있다."""
         self._rpc("assign_account", {"p_pc": pc_id, "p_slot": slot, "p_account": account_id, "p_game": game})
+
+    # ---- 캐릭터 이미지 (현황판)
+    def char_image_hashes(self) -> dict[int, str]:
+        """볼 수 있는 캐릭터 이미지들의 {캐릭터 id: hash} (이미지 내용은 안 받음)."""
+        return {r["character_id"]: r["hash"] for r in self._get("character_images", {"select": "character_id,hash"})}
+
+    def char_images(self, ids: list[int]) -> dict[int, str]:
+        """{캐릭터 id: base64 이미지}"""
+        out = {}
+        for k in range(0, len(ids), 40):
+            part = ",".join(str(i) for i in ids[k:k + 40])
+            for r in self._get("character_images", {"select": "character_id,image", "character_id": f"in.({part})"}):
+                out[r["character_id"]] = r["image"]
+        return out
+
+    def set_char_image(self, char_id: int, image_b64: str) -> None:
+        """'' = 지우기"""
+        self._rpc("set_char_image", {"p_char": char_id, "p_image": image_b64 or ""})
 
     def set_slot_game(self, pc_id: int, slot: int, account_id: int, old: str, game: str) -> None:
         """자리의 용도(게임) 바꾸기. old: 화면에 보이던 용도 (그 사이 달라졌으면 서버가 거절)."""

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .. import logsetup
 from ..db import RepoError
 from ..models import AGENT_KINDS, COMMAND_STATUS, GAMES, Agent
 from .common import (
@@ -26,6 +27,7 @@ from .common import (
 )
 from . import sheet as _sheet
 from .bg import bg, reload_async
+from .charimg import images
 from .pcboard import PcBoard
 from .sheet import SheetNav
 
@@ -731,6 +733,7 @@ class AgentsTab(QWidget):
         self.pending: list[Agent] = []
         self.commands: dict[int, list[dict]] = {}
         self.acc_names: dict[int, str] = {}
+        self.accs: dict = {}     # 계정 id → 계정 (현황판 자리 칸)
         self.checked: set[int] = set()
         self.current_pc: int | None = None
         self.pending_choice: dict[str, int] = {}   # 연결 대기 실행기별로 내가 고른 컴퓨터 (새로고침해도 유지)
@@ -971,19 +974,27 @@ class AgentsTab(QWidget):
     def fetch(self):
         """서버에서 읽기만 (뒤 작업 줄에서 불러도 됨)."""
         pcs = self.repo.list_pcs()
-        names = {a.id: f"[{a.provider}] {a.login_id}" for a in self.repo.list_accounts()}
+        accs = self.repo.list_accounts()
+        names = {a.id: f"[{a.provider}] {a.login_id}" for a in accs}
         try:
             self.repo.sync_pc_creds()
         except RepoError:
             pass
-        return pcs, names, self._fetch_tick([p.id for p in pcs])
+        return pcs, names, self._fetch_tick([p.id for p in pcs]), {a.id: a for a in accs}
 
     def show_data(self, data) -> None:
-        self.pcs, self.acc_names, tick = data
+        self.pcs, self.acc_names, tick = data[:3]
+        if len(data) > 3:
+            self.accs = data[3]    # 현황판 자리 칸 (대표 캐릭터, 용도, 정지)
         self._show_tick(tick)
 
     def _fetch_tick(self, pc_ids: list[int]):
-        return self.repo.list_agents(), self.repo.list_commands(pc_ids)
+        try:
+            imgs = images().fetch(self.repo)   # 바뀐 캐릭터 이미지만
+        except RepoError as e:
+            logsetup.log.warning("캐릭터 이미지 읽기 실패: %s", e)
+            imgs = None
+        return self.repo.list_agents(), self.repo.list_commands(pc_ids), imgs
 
     def _tick(self) -> None:
         """실행기 상태와 명령 기록만 다시 읽기."""
@@ -1020,7 +1031,9 @@ class AgentsTab(QWidget):
         bg().run(self.repo, lambda: self._fetch_tick(ids), ok, fail)
 
     def _show_tick(self, tick) -> None:
-        agents, cmds = tick
+        agents, cmds = tick[:2]
+        if len(tick) > 2:
+            images().apply(tick[2])
         self.cloud_names = latest_names(agents)
         mine = {p.id for p in self.pcs}
         self.agents = {a.pc_id: a for a in agents if a.pc_id in mine}

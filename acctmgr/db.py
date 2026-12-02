@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS characters (
     level_job   TEXT NOT NULL DEFAULT '',
     sort        INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS character_images (
+    character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+    image        TEXT NOT NULL,
+    hash         TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pcs (
     id          INTEGER PRIMARY KEY,
     no          INTEGER NOT NULL UNIQUE,
@@ -239,18 +244,65 @@ class Repository:
                     raise ConflictError("다른 사람이 먼저 이 계정을 수정했어요. 최신 내용을 다시 불러온 뒤 수정하세요.")
                 acc.version += 1
                 action = "계정 수정"
-            self.conn.execute("DELETE FROM characters WHERE account_id=?", (acc.id,))
-            for i, c in enumerate(acc.characters):
-                if c.nickname.strip() or c.level_job.strip():
-                    self.conn.execute(
-                        "INSERT INTO characters(account_id, game, nickname, level_job, sort) VALUES (?,?,?,?,?)",
-                        (acc.id, c.game, c.nickname.strip(), c.level_job.strip(), i))
+            self._save_chars(acc)
             if acc.withdrawn or acc.auth_blocked:
                 # 탈퇴/인증불가 계정은 자리에서 자동으로 뺀다
                 self.conn.execute("DELETE FROM assignments WHERE account_id=?", (acc.id,))
             if log:
                 self._log(action, f"[{acc.provider}] {acc.login_id.strip()} ({acc.owner})")
         return acc.id
+
+    def _save_chars(self, acc: Account) -> None:
+        """캐릭터는 지우고 새로 만들지 않고 같은 줄을 고친다 (붙여 둔 이미지가 남게).
+        id가 없으면 같은 게임·닉네임의 캐릭터를 이어 쓴다."""
+        have = [dict(r) for r in self.conn.execute(
+            "SELECT id, game, nickname FROM characters WHERE account_id=? ORDER BY sort, id", (acc.id,))]
+        keep: list[int] = []
+        i = 0
+        for c in acc.characters:
+            nick, lj = c.nickname.strip(), c.level_job.strip()
+            if not (nick or lj):
+                continue
+            cid = c.id if any(h["id"] == c.id for h in have) and c.id not in keep else None
+            if cid is None:
+                cid = next((h["id"] for h in have if h["game"] == c.game and h["nickname"] == nick
+                            and h["id"] not in keep), None)
+            if cid is None:
+                cid = self.conn.execute(
+                    "INSERT INTO characters(account_id, game, nickname, level_job, sort) VALUES (?,?,?,?,?)",
+                    (acc.id, c.game, nick, lj, i)).lastrowid
+            else:
+                self.conn.execute("UPDATE characters SET game=?, nickname=?, level_job=?, sort=? WHERE id=?",
+                                  (c.game, nick, lj, i, cid))
+            keep.append(cid)
+            i += 1
+        gone = [h["id"] for h in have if h["id"] not in keep]
+        if gone:
+            self.conn.execute(f"DELETE FROM characters WHERE id IN ({','.join('?' * len(gone))})", gone)
+
+    # ---- 캐릭터 이미지 (현황판)
+    def char_image_hashes(self) -> dict[int, str]:
+        return {r["character_id"]: r["hash"] for r in self.conn.execute("SELECT character_id, hash FROM character_images")}
+
+    def char_images(self, ids: list[int]) -> dict[int, str]:
+        if not ids:
+            return {}
+        q = f"SELECT character_id, image FROM character_images WHERE character_id IN ({','.join('?' * len(ids))})"
+        return {r["character_id"]: r["image"] for r in self.conn.execute(q, list(ids))}
+
+    def set_char_image(self, char_id: int, image_b64: str) -> None:
+        import hashlib
+        r = self.conn.execute("SELECT account_id, game, nickname FROM characters WHERE id=?", (char_id,)).fetchone()
+        if not r:
+            raise RepoError("없는 캐릭터예요. 새로고침 후 다시 시도하세요.")
+        with self.conn:
+            if image_b64:
+                self.conn.execute("INSERT OR REPLACE INTO character_images(character_id, image, hash) VALUES (?,?,?)",
+                                  (char_id, image_b64, hashlib.md5(image_b64.encode()).hexdigest()))
+            else:
+                self.conn.execute("DELETE FROM character_images WHERE character_id=?", (char_id,))
+            self._log("캐릭터 이미지" if image_b64 else "캐릭터 이미지 지움",
+                      f"{self._acc_label(r['account_id'])} [{r['game']}] {r['nickname']}")
 
     def delete_account(self, account_id: int) -> None:
         a = self.get_account(account_id)

@@ -5,14 +5,15 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QPainter
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt
+from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ..models import COMMAND_STATUS
-from .common import T, button, px
+from ..models import COMMAND_STATUS, GAMES
+from .charimg import image_menu, images
+from .common import T, button, game_colors, px
 
 CARD_W = 236   # 가로 '자동'일 때 카드 하나의 대략 폭 (화면 배율 반영 전)
 
@@ -45,6 +46,136 @@ def _repolish(w: QWidget, **props) -> None:
         w.style().unpolish(w)
         w.style().polish(w)
         w.update()
+
+
+class Portrait(QWidget):
+    """자리 칸의 정사각형 이미지. 위 왼쪽 = A/B/자리 번호, 아래 왼쪽 = 용도(게임 색). 누르면 이미지 메뉴."""
+
+    def __init__(self, card: "PcCard", slot: int):
+        super().__init__()
+        self.card, self.slot = card, slot
+        self.pix = None
+        self.tag = ""
+        self.use = ""
+        self.empty = True
+        self.hint = ""
+        sp = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
+        self.setMinimumSize(px(60), px(60))
+        self.setCursor(Qt.PointingHandCursor)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, w: int) -> int:
+        return w
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        if self.minimumHeight() != self.width():   # 높이 = 너비 (정사각형). 카드 높이도 같이 맞춰진다
+            self.setMinimumHeight(self.width())
+            self.setMaximumHeight(self.width())
+
+    def set(self, pix, tag: str, use: str, empty: bool, hint: str) -> None:
+        key = (id(pix) if pix is not None else None, tag, use, empty, hint)
+        if key != getattr(self, "_key", None):
+            self._key = key
+            self.pix, self.tag, self.use, self.empty, self.hint = pix, tag, use, empty, hint
+            self.update()
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton:
+            self.card.board.on_image(self.card.pc_id, self.slot)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)   # 칸을 꽉 채움
+        rad = px(8)
+        path = QPainterPath()
+        path.addRoundedRect(r, rad, rad)
+        if self.empty:
+            pen = QPen(QColor(T("slot_empty_line")), 1.2, Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+        else:
+            p.fillPath(path, QColor(T("slot_locked")))
+            if self.pix is not None:
+                p.save()
+                p.setClipPath(path)
+                n = max(r.width(), r.height())          # 정사각형 그림을 칸에 꽉 차게 (넘치는 부분은 잘림)
+                p.drawPixmap(QRectF(r.center().x() - n / 2, r.center().y() - n / 2, n, n).toRect(), self.pix)
+                p.restore()
+        if self.pix is None:
+            f = QFont(self.font())
+            f.setPixelSize(px(11))
+            p.setFont(f)
+            p.setPen(QColor(T("faint")))
+            p.drawText(r.adjusted(px(4), 0, -px(4), 0), Qt.AlignCenter | Qt.TextWordWrap, self.hint)
+        f = QFont(self.font())
+        f.setPixelSize(px(11))
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        h = fm.height() + px(4)
+        if self.tag:                          # A / B / 3 …
+            w = fm.horizontalAdvance(self.tag) + px(10)
+            box = QRectF(r.left() + px(5), r.top() + px(5), w, h)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T("surface")))
+            p.drawRoundedRect(box, px(5), px(5))
+            p.setPen(QColor(T("ink")))
+            p.drawText(box, Qt.AlignCenter, self.tag)
+        if not self.empty:                    # 용도
+            text = self.use or "미정"
+            w = fm.horizontalAdvance(text) + px(14)
+            box = QRectF(r.left() + px(5), r.bottom() - px(5) - h, w, h)
+            if self.use:
+                bg, fg = game_colors(self.use)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(bg))
+            else:
+                fg = T("muted")
+                p.setPen(QPen(QColor(T("input_border")), 1))
+                p.setBrush(QColor(T("surface")))
+            p.drawRoundedRect(box, h / 2, h / 2)
+            p.setPen(QColor(fg))
+            p.drawText(box, Qt.AlignCenter, text)
+        p.end()
+
+
+class SlotTile(QFrame):
+    """자리 하나: 이미지 + 대표 캐릭터 닉네임 + 레벨/직업(또는 정지)."""
+
+    def __init__(self, card: "PcCard", slot: int):
+        super().__init__()
+        self.setObjectName("cardSlot")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(px(5), px(5), px(5), px(5))
+        v.setSpacing(px(2))
+        self.portrait = Portrait(card, slot)
+        self.nick = ElidedLabel("", "cardAcc")
+        self.sub = ElidedLabel("", "cardSmall")
+        v.addWidget(self.portrait)
+        v.addWidget(self.nick)
+        v.addWidget(self.sub)
+
+
+def slot_view(pc, slot: int, accs: dict):
+    """자리 칸에 보일 것: (계정, 용도 게임, 대표 캐릭터). 용도가 미정이면 캐릭터가 있는 첫 게임."""
+    aid = pc.slots[slot - 1] if len(pc.slots) >= slot else None
+    use = pc.uses[slot - 1] if len(getattr(pc, "uses", [])) >= slot else ""
+    acc = accs.get(aid) if aid else None
+    if acc is None:
+        return aid, None, use, None
+    game = use or next((g for g in GAMES if acc.main(g)), GAMES[0] if GAMES else "")
+    return aid, acc, game, acc.main(game)
 
 
 def _color(lab: QLabel, key: str | None, bold: bool = False) -> None:
@@ -85,25 +216,10 @@ class PcCard(QFrame):
         self.state = ElidedLabel()
         v.addWidget(self.state)
 
-        slots = QHBoxLayout()
-        slots.setSpacing(px(6))
-        self.slot_names = []
-        self.slot_tags = []
-        for tag in ("A · 1자리", "B · 2자리"):
-            f = QFrame()
-            f.setObjectName("cardSlot")
-            sl = QVBoxLayout(f)
-            sl.setContentsMargins(px(8), px(5), px(8), px(6))
-            sl.setSpacing(px(1))
-            t = QLabel(tag)
-            t.setObjectName("cardTag")
-            n = ElidedLabel("", "cardAcc")
-            self.slot_tags.append(t)
-            sl.addWidget(t)
-            sl.addWidget(n)
-            slots.addWidget(f, 1)
-            self.slot_names.append(n)
-        v.addLayout(slots)
+        self.slot_grid = QGridLayout()      # 자리 수만큼 이미지 칸 (한 줄에 2개)
+        self.slot_grid.setSpacing(px(6))
+        self.tiles: list[SlotTile] = []
+        v.addLayout(self.slot_grid)
 
         self.now = ElidedLabel()
         v.addWidget(self.now)
@@ -133,6 +249,18 @@ class PcCard(QFrame):
 
     def set_current(self, on: bool) -> None:
         _repolish(self, current=on)
+
+    def set_slot_count(self, n: int) -> None:
+        if n == len(self.tiles):
+            return
+        for t in self.tiles:
+            t.setParent(None)
+            t.deleteLater()
+        self.tiles = [SlotTile(self, i + 1) for i in range(n)]
+        for i, t in enumerate(self.tiles):
+            self.slot_grid.addWidget(t, i // 2, i % 2)
+        for c in range(2):
+            self.slot_grid.setColumnStretch(c, 1)
 
 
 class _BoardNav(QObject):
@@ -245,7 +373,7 @@ class PcBoard(QScrollArea):
         for c in range(max(old, n)):
             self.grid.setColumnStretch(c, 1 if c < n else 0)
         for i, pid in enumerate(self.order):
-            self.grid.addWidget(self.cards[pid], i // n, i % n)
+            self.grid.addWidget(self.cards[pid], i // n, i % n, Qt.AlignTop)   # 높이가 달라도 위쪽에 맞춤
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
@@ -273,6 +401,22 @@ class PcBoard(QScrollArea):
     def on_pick(self, pc_id: int) -> None:
         self.set_current(pc_id)
         self.tab._card_pick(pc_id)
+
+    def on_image(self, pc_id: int, slot: int) -> None:
+        """자리 이미지를 누름: 그 자리 용도의 대표 캐릭터 이미지를 넣거나 바꾸는 메뉴."""
+        pc = next((p for p in self.tab.pcs if p.id == pc_id), None)
+        if pc is None:
+            return
+        aid, acc, game, ch = slot_view(pc, slot, self.tab.accs)
+        if acc is None:
+            what = "빈 자리예요" if aid is None else "볼 수 없는 계정이에요"
+        elif ch is None or ch.id is None:
+            what = f"{game} 캐릭터가 없어요. 계정 화면에서 캐릭터를 먼저 넣어 주세요"
+        else:
+            what = f"{slot}자리 · {game} 대표 캐릭터 · {ch.nickname or acc.login_id}"
+        m = image_menu(self, self.tab.repo, ch.id if acc is not None and ch is not None else None, what,
+                       lambda: self.render())
+        m.popup(QCursor.pos())
 
     def on_settings(self, pc_id: int) -> None:
         pc = next((p for p in self.tab.pcs if p.id == pc_id), None)
@@ -329,16 +473,42 @@ class PcBoard(QScrollArea):
             _color(card.state, color, bold=True)
             _repolish(card, off=(key in ("off", "none")))
 
-            for i, lab in enumerate(card.slot_names):
-                aid = pc.slots[i] if len(pc.slots) > i else None
-                name = tab.acc_names.get(aid, "") if aid else ""
-                game, login = "", name
-                if name.startswith("[") and "] " in name:   # "[게임] 아이디" → 게임은 작은 글씨로, 칸엔 아이디만
-                    game, login = name[1:].split("] ", 1)
-                card.slot_tags[i].setText(("A" if i == 0 else "B") + (f" · {game}" if game else f" · {i + 1}자리"))
-                lab.setText(login or "비어 있음")
-                lab.setToolTip(name)
-                _color(lab, None if name else "faint")
+            card.set_slot_count(len(pc.slots))
+            accs = getattr(tab, "accs", {})
+            size = card.tiles[0].portrait.width() if card.tiles else px(100)
+            can = tab.repo.me.can("can_edit_account")
+            for i, tile in enumerate(card.tiles, start=1):
+                aid, acc, game, ch = slot_view(pc, i, accs)
+                tag = "A" if i == 1 else "B" if i == 2 else str(i)
+                if aid is None:
+                    tile.portrait.set(None, tag, "", True, "비어 있음")
+                    tile.nick.setText("")
+                    tile.sub.setText("")
+                    tile.setToolTip(f"{i}자리: 비어 있음")
+                    continue
+                if acc is None:
+                    tile.portrait.set(None, tag, pc.uses[i - 1] if len(pc.uses) >= i else "", False, "")
+                    tile.nick.setText("다른 담당자 계정")
+                    tile.sub.setText("")
+                    _color(tile.nick, "muted")
+                    continue
+                pix = images().pixmap(ch.id, max(size, px(60))) if ch else None
+                hint = ("눌러서\n이미지 넣기" if can else "이미지 없음") if ch else "캐릭터 없음"
+                tile.portrait.set(pix, tag, pc.uses[i - 1] if len(pc.uses) >= i else "", False, hint)
+                more = len(acc.chars(game)) - 1
+                tile.nick.setText((ch.nickname if ch else acc.login_id) + (f"  외 {more}" if more > 0 else ""))
+                _color(tile.nick, None, bold=True)
+                ban = acc.ban(game) if game else None
+                if ban is not None and ban.active():
+                    tile.sub.setText(f"{game} 정지" + (f" ~{ban.until[5:10]}" if ban.until else ""))
+                    _color(tile.sub, "danger")
+                else:
+                    tile.sub.setText(ch.lj if ch else f"[{acc.provider}] {acc.login_id}")
+                    _color(tile.sub, "muted")
+                tile.setToolTip(f"{i}자리" + (" (A 로그인)" if i == 1 else " (B 로그인)" if i == 2 else "")
+                                + f"\n[{acc.provider}] {acc.login_id} ({acc.owner or '명의자 없음'})"
+                                + (f"\n{game} 대표: {ch.text()}" if ch else "")
+                                + "\n이미지를 누르면 이미지 넣기·바꾸기")
 
             if s.get("busy"):
                 card.now.setText("▶ " + (s.get("job") or "작업 중"))

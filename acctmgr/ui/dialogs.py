@@ -3,8 +3,8 @@ from __future__ import annotations
 import copy
 import re
 
-from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QDateTime, QSize, Qt
+from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from ..db import Repository, RepoError
 from ..models import GAMES, PC, PROVIDERS, Account, Ban, Character, join_level_job, split_level_job
+from .charimg import image_menu, images
 from .common import T, copy_text, muted, px, style_table
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$")  # 해제 시각 (시간은 없어도 됨)
@@ -126,14 +127,19 @@ class BanField(QWidget):
 
 
 class CharacterEditor(QWidget):
-    """한 게임의 캐릭터 목록 편집기. 맨 위 줄이 대표 캐릭터. 레벨과 직업은 따로 입력한다."""
+    """한 게임의 캐릭터 목록 편집기. 맨 위 줄이 대표 캐릭터. 레벨과 직업은 따로 입력한다.
+    줄마다 어떤 캐릭터인지(id)를 기억해서, 대표를 바꾸거나 줄을 지워도 이미지가 엉뚱한 캐릭터로 가지 않는다.
+    이미지 칸을 누르면 그 캐릭터의 이미지를 바로 넣거나 바꾼다 (repo를 줬을 때, 저장된 캐릭터만)."""
 
-    COLS = ["", "닉네임", "레벨", "직업"]
+    COLS = ["", "닉네임", "레벨", "직업", "이미지"]
+    ID_ROLE = Qt.UserRole + 7
+    IMG = 4
 
-    def __init__(self, game: str, chars: list[Character], editable: bool = True, parent=None):
+    def __init__(self, game: str, chars: list[Character], editable: bool = True, parent=None, repo=None):
         super().__init__(parent)
         self.game = game
         self.editable = editable
+        self.repo = repo
         self.table = QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
         hh = self.table.horizontalHeader()
@@ -141,8 +147,12 @@ class CharacterEditor(QWidget):
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.Fixed)
         hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.Fixed)
         self.table.setColumnWidth(0, px(56))
         self.table.setColumnWidth(2, px(70))
+        self.table.setColumnWidth(4, px(64))
+        self.table.setIconSize(QSize(px(28), px(28)))
+        self.table.cellClicked.connect(self._cell_clicked)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(px(34))
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -151,7 +161,7 @@ class CharacterEditor(QWidget):
         if not editable:
             self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         for c in chars:
-            self._append(c.nickname, c.level, c.job)
+            self._append(c.nickname, c.level, c.job, c.id)
 
         head = QHBoxLayout()
         head.addWidget(section(f"{game} 캐릭터"))
@@ -183,19 +193,49 @@ class CharacterEditor(QWidget):
         lay.addLayout(btns)
         self._mark()
 
-    def _append(self, nick: str = "", level: str = "", job: str = "") -> int:
+    def _append(self, nick: str = "", level: str = "", job: str = "", cid: int | None = None) -> int:
         r = self.table.rowCount()
         self.table.insertRow(r)
         mark = QTableWidgetItem("")
         mark.setFlags(mark.flags() & ~Qt.ItemIsEditable)
         mark.setTextAlignment(Qt.AlignCenter)
+        mark.setData(self.ID_ROLE, cid)
         self.table.setItem(r, 0, mark)
         self.table.setItem(r, 1, QTableWidgetItem(nick))
         lv = QTableWidgetItem(level)
         lv.setTextAlignment(Qt.AlignCenter)
         self.table.setItem(r, 2, lv)
         self.table.setItem(r, 3, QTableWidgetItem(job))
+        img = QTableWidgetItem("")
+        img.setFlags(img.flags() & ~Qt.ItemIsEditable)
+        img.setTextAlignment(Qt.AlignCenter)
+        self.table.setItem(r, self.IMG, img)
+        self._show_image(r)
         return r
+
+    def _cid(self, r: int):
+        it = self.table.item(r, 0)
+        return it.data(self.ID_ROLE) if it else None
+
+    def _show_image(self, r: int) -> None:
+        it = self.table.item(r, self.IMG)
+        cid = self._cid(r)
+        pm = images().pixmap(cid, px(28)) if cid is not None else None
+        it.setIcon(pm if pm is not None else QIcon())
+        it.setText("" if pm is not None else ("넣기" if cid is not None and self.repo is not None else "-"))
+        it.setForeground(QColor(T("accent_text") if cid is not None else T("faint")))
+        it.setToolTip("눌러서 이 캐릭터의 이미지 넣기·바꾸기 (현황판에 보여요, 바로 저장돼요)" if cid is not None
+                      else "캐릭터를 저장한 뒤에 이미지를 넣을 수 있어요")
+
+    def _cell_clicked(self, r: int, c: int) -> None:
+        if c != self.IMG or self.repo is None:
+            return
+        nick = (self.table.item(r, 1).text() if self.table.item(r, 1) else "").strip()
+        cid = self._cid(r)
+        what = f"{self.game} · {nick}" if cid is not None else "캐릭터를 저장한 뒤에 이미지를 넣을 수 있어요"
+        m = image_menu(self, self.repo, cid, what, lambda: self._show_image(r))
+        rect = self.table.visualRect(self.table.model().index(r, c))
+        m.popup(self.table.viewport().mapToGlobal(rect.bottomLeft()))
 
     def _mark(self) -> None:
         for r in range(self.table.rowCount()):
@@ -214,6 +254,9 @@ class CharacterEditor(QWidget):
             return it.text() if it else ""
         return [(t(r, 1), t(r, 2), t(r, 3)) for r in range(self.table.rowCount())]
 
+    def _ids(self) -> list:
+        return [self._cid(r) for r in range(self.table.rowCount())]
+
     def _add(self) -> None:
         r = self._append()
         self._mark()
@@ -224,11 +267,14 @@ class CharacterEditor(QWidget):
         r = self.table.currentRow()
         if r <= 0:
             return
-        rows = self._rows()
+        rows, ids = self._rows(), self._ids()
         rows.insert(0, rows.pop(r))
+        ids.insert(0, ids.pop(r))
         for i, vals in enumerate(rows):
             for c, v in enumerate(vals, start=1):
                 self.table.item(i, c).setText(v)
+            self.table.item(i, 0).setData(self.ID_ROLE, ids[i])   # 이미지가 캐릭터를 따라가게
+            self._show_image(i)
         self.table.setCurrentCell(0, 1)
         self._mark()
 
@@ -240,7 +286,7 @@ class CharacterEditor(QWidget):
 
     def value(self) -> list[Character]:
         out = []
-        for nick, level, job in self._rows():
+        for (nick, level, job), cid in zip(self._rows(), self._ids()):
             level = level.strip()
             if level and not level.isdigit():
                 # 레벨 칸에 '104프리'처럼 섞어 적었으면 나눠서 저장
@@ -248,7 +294,7 @@ class CharacterEditor(QWidget):
                 level, job = lv, (jb + " " + job).strip()
             lj = join_level_job(level, job)
             if nick.strip() or lj:
-                out.append(Character(self.game, nick.strip(), lj))
+                out.append(Character(self.game, nick.strip(), lj, cid))
         return out
 
 
@@ -263,7 +309,7 @@ class CharacterDialog(QDialog):
         can = repo.me.can("can_edit_account")
         self.setWindowTitle(f"{game} 캐릭터 — {acc.owner or acc.login_id}")
         self.resize(px(620), px(440))
-        self.editor = CharacterEditor(game, self.acc.chars(game), can)
+        self.editor = CharacterEditor(game, self.acc.chars(game), can, repo=repo)
         box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         box.button(QDialogButtonBox.Save).setText("저장")
         box.button(QDialogButtonBox.Save).setObjectName("primary")
@@ -350,7 +396,7 @@ class AccountDialog(QDialog):
         form.addRow(section("메모"))
         form.addRow("비고", self.note)
 
-        self.editors = {g: CharacterEditor(g, a.chars(g), self.can_save) for g in GAMES}
+        self.editors = {g: CharacterEditor(g, a.chars(g), self.can_save, repo=repo if acc else None) for g in GAMES}
 
         box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         box.button(QDialogButtonBox.Save).setText("저장")

@@ -139,6 +139,14 @@ create index if not exists characters_account_idx on public.characters(account_i
 -- 게임 종류는 관리자가 추가할 수 있으므로 이전에 걸어 둔 제한을 푼다
 alter table public.characters drop constraint if exists characters_game_check;
 
+-- 캐릭터 이미지 (현황판에 보임). 작게 줄인 PNG/JPEG를 base64로. hash로 바뀐 것만 받아 간다.
+create table if not exists public.character_images (
+    character_id bigint primary key references public.characters(id) on delete cascade,
+    image        text not null,
+    hash         text not null,
+    updated_at   timestamptz not null default now()
+);
+
 create table if not exists public.assignments (
     pc_id       bigint not null references public.pcs(id) on delete cascade,
     slot        integer not null,
@@ -338,6 +346,7 @@ alter table public.team_keys     enable row level security;
 alter table public.pcs           enable row level security;
 alter table public.accounts      enable row level security;
 alter table public.characters    enable row level security;
+alter table public.character_images enable row level security;
 alter table public.assignments   enable row level security;
 alter table public.audit_log     enable row level security;
 alter table public.app_settings  enable row level security;
@@ -377,6 +386,10 @@ create policy pcs_read on public.pcs for select to authenticated
 drop policy if exists accounts_read on public.accounts;
 create policy accounts_read on public.accounts for select to authenticated
     using (_acc_visible(team_id, delete_requested_at));
+
+drop policy if exists character_images_read on public.character_images;
+create policy character_images_read on public.character_images for select to authenticated
+    using (exists (select 1 from characters c where c.id = character_id and can_see_account(c.account_id)));
 
 drop policy if exists characters_read on public.characters;
 create policy characters_read on public.characters for select to authenticated
@@ -436,6 +449,8 @@ declare
     v_cur     accounts%rowtype;
     c         jsonb;
     i         integer := 0;
+    v_cid     bigint;
+    v_keep    bigint[] := '{}';
 begin
     if not is_member() then raise exception '권한이 없어요. 관리자 승인을 기다려 주세요.'; end if;
     if v_key = '' then raise exception '아이디를 입력하세요.'; end if;
@@ -491,14 +506,35 @@ begin
         perform _log('계정 수정', _acc_label(v_id), v_team);
     end if;
 
-    delete from characters where account_id = v_id;
+    -- 캐릭터는 지우고 새로 만들지 않고 같은 줄을 고친다 (붙여 둔 이미지가 남게).
+    -- id가 없으면(예전 AM) 같은 게임·닉네임의 캐릭터를 찾아 이어 쓴다.
     for c in select * from jsonb_array_elements(coalesce(p -> 'characters', '[]'::jsonb)) loop
         if trim(coalesce(c ->> 'nickname', '')) <> '' or trim(coalesce(c ->> 'level_job', '')) <> '' then
-            insert into characters (account_id, game, nickname, level_job, sort)
-            values (v_id, c ->> 'game', trim(coalesce(c ->> 'nickname', '')), trim(coalesce(c ->> 'level_job', '')), i);
+            v_cid := null;
+            if nullif(c ->> 'id', '') is not null then
+                select id into v_cid from characters
+                 where id = (c ->> 'id')::bigint and account_id = v_id and id <> all(v_keep);
+            end if;
+            if v_cid is null then
+                select id into v_cid from characters
+                 where account_id = v_id and game = c ->> 'game' and nickname = trim(coalesce(c ->> 'nickname', ''))
+                   and id <> all(v_keep)
+                 order by sort, id limit 1;
+            end if;
+            if v_cid is null then
+                insert into characters (account_id, game, nickname, level_job, sort)
+                values (v_id, c ->> 'game', trim(coalesce(c ->> 'nickname', '')), trim(coalesce(c ->> 'level_job', '')), i)
+                returning id into v_cid;
+            else
+                update characters set game = c ->> 'game', nickname = trim(coalesce(c ->> 'nickname', '')),
+                    level_job = trim(coalesce(c ->> 'level_job', '')), sort = i
+                where id = v_cid;
+            end if;
+            v_keep := v_keep || v_cid;
             i := i + 1;
         end if;
     end loop;
+    delete from characters where account_id = v_id and id <> all(v_keep);
 
     if coalesce((p ->> 'withdrawn')::boolean, false) or coalesce((p ->> 'auth_blocked')::boolean, false) then
         delete from assignments where account_id = v_id;
@@ -586,6 +622,32 @@ begin
         end if;
     end loop;
     perform _log('삭제 거절', _acc_label(p_id) || v_back, v_acc.team_id);
+end $$;
+
+-- 캐릭터 이미지 넣기/바꾸기 ('' = 지우기). 계정 수정 권한이 있어야 한다.
+create or replace function public.set_char_image(p_char bigint, p_image text) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+    v_acc  bigint;
+    v_team bigint;
+    v_nick text;
+    v_game text;
+begin
+    select c.account_id, a.team_id, c.nickname, c.game into v_acc, v_team, v_nick, v_game
+      from characters c join accounts a on a.id = c.account_id where c.id = p_char;
+    if not found then raise exception '없는 캐릭터예요. 새로고침한 뒤 다시 시도하세요.'; end if;
+    if not (can_see_account(v_acc) and has_perm('edit_account')) then
+        raise exception '이 캐릭터의 이미지를 바꿀 권한이 없어요.';
+    end if;
+    if coalesce(p_image, '') = '' then
+        delete from character_images where character_id = p_char;
+        perform _log('캐릭터 이미지 지움', format('%s [%s] %s', _acc_label(v_acc), v_game, v_nick), v_team);
+        return;
+    end if;
+    if length(p_image) > 600000 then raise exception '이미지가 너무 커요.'; end if;
+    insert into character_images (character_id, image, hash) values (p_char, p_image, md5(p_image))
+    on conflict (character_id) do update set image = excluded.image, hash = excluded.hash, updated_at = now();
+    perform _log('캐릭터 이미지', format('%s [%s] %s', _acc_label(v_acc), v_game, v_nick), v_team);
 end $$;
 
 -- ============================================================ 컴퓨터
@@ -1813,11 +1875,11 @@ end $$;
 grant usage on schema public to authenticated;
 revoke all on public.profiles, public.teams, public.team_master, public.team_members, public.user_keys,
               public.user_secrets, public.team_keys, public.pcs, public.accounts, public.characters,
-              public.assignments, public.audit_log, public.app_settings,
+              public.assignments, public.audit_log, public.app_settings, public.character_images,
               public.agents, public.pc_creds, public.pc_commands from anon, authenticated;
 grant select on public.profiles, public.teams, public.team_master, public.team_members, public.user_keys,
                 public.user_secrets, public.team_keys, public.pcs, public.accounts, public.characters,
-                public.assignments, public.audit_log, public.app_settings,
+                public.assignments, public.audit_log, public.app_settings, public.character_images,
                 public.agents, public.pc_creds, public.pc_commands to authenticated;
 
 -- ============================================================ 실행 권한
@@ -1832,7 +1894,7 @@ grant execute on function
     public.assign_account(bigint, integer, bigint, text), public.unassign_slot(bigint, integer, bigint, text),
     public.move_account(bigint, bigint, integer, bigint, integer),
     public.swap_slots(bigint, integer, integer, bigint, bigint, text, text),
-    public.set_slot_game(bigint, integer, bigint, text, text),
+    public.set_slot_game(bigint, integer, bigint, text, text), public.set_char_image(bigint, text),
     public.save_profile(jsonb), public.create_team(text, text, text, text), public.rename_team(bigint, text),
     public.delete_team(bigint), public.set_team_secret(bigint, text, text, text),
     public.register_key(text, text, text), public.grant_team_key(bigint, uuid, text, text),
