@@ -769,6 +769,12 @@ class AgentsTab(QWidget):
         bar2.addWidget(group("다른 프로그램:", *amp,
                              *[button(AGENT_KINDS[kind], "", lambda _=False, k=kind: self._send_checked(k))
                                for kind in ("map_run", "map_stop")]))
+        mem_tip = ("그 PC에 깔린 Mem Reduct를 실행기가 찾아서 써요 (설치 위치가 달라도 돼요).\n"
+                   "메모리 정리 = Mem Reduct의 [메모리 정리] 버튼과 같은 정리예요. Mem Reduct가 꺼져 있어도 돼요 (10~30초)\n"
+                   "실행기 26.12.3.1부터 돼요")
+        bar2.addWidget(group("Mem Reduct:", *[button(text, "", lambda _=False, k=kind: self._send_checked(k), mem_tip)
+                                              for kind, text in (("memreduct_run", "실행"), ("memreduct_clean", "메모리 정리"),
+                                                                 ("memreduct_stop", "종료"))]))
         wb = button("실행기 창", "", None, "체크한 컴퓨터의 실행기 창을 화면에 띄우거나 트레이로 보내요 (그 PC에 들어가지 않아도 돼요)")
         wm = QMenu(wb)
         wm.addAction("창 열기 (화면에 띄우기)", lambda: self._send_checked("window_show"))
