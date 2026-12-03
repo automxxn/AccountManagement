@@ -134,6 +134,23 @@ def _calendar_icon(color: str) -> str:
                  f'<rect x="9" y="8.5" width="2" height="2" fill="{color}"/></svg>')
 
 
+def _tone_rules() -> str:
+    """PC 조종 버튼 묶음: 프로그램 아이콘의 대표색으로 테두리·바탕·제목을 살짝 물들인다."""
+    from PySide6.QtGui import QColor
+    from .progicons import TONES
+    dark = _state["theme"] == "dark"
+    out = []
+    for name, hexc in TONES.items():
+        q = QColor(hexc)
+        r, g, b = q.red(), q.green(), q.blue()
+        mix = (lambda v: round(v + (255 - v) * 0.3)) if dark else (lambda v: round(v * 0.62))
+        title = QColor(mix(r), mix(g), mix(b)).name()
+        out.append(f'QFrame#cmdBlock[tone="{name}"] {{ border-color: rgba({r},{g},{b},{0.55 if dark else 0.6}); '
+                   f'background: rgba({r},{g},{b},{0.08 if dark else 0.06}); }}')
+        out.append(f'QFrame#cmdBlock[tone="{name}"] QLabel#cmdTitle {{ color: {title}; }}')
+    return "\n".join(out)
+
+
 def build_style() -> str:
     c = THEMES[_state["theme"]]
     p = px
@@ -241,6 +258,12 @@ QLabel#statValue[tone="success"] {{ color: {c['success']}; }}
 QLabel#statValue[tone="danger"] {{ color: {c['danger']}; }}
 QFrame#panelHead {{ border: none; border-bottom: 1px solid {c['line']}; }}
 QFrame#vline {{ background: {c['line']}; max-width: 1px; min-width: 1px; border: none; }}
+QFrame#cmdBlock {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 10px; }}
+QFrame#cmdBlock[main="true"] {{ border-color: {c['accent_line']}; }}
+QFrame#cmdBlock QFrame#vline {{ margin: {p(3)}px 0; }}
+QLabel#cmdTitle {{ font-weight: bold; font-size: {p(12)}px; }}
+QFrame#cmdBlock[main="true"] QLabel#cmdTitle {{ color: {c['accent_text']}; }}
+{_tone_rules()}
 
 QFrame#pcRow {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 12px; }}
 QFrame#pcRow[active="true"] {{ border: 1px solid {c['accent_line']}; }}
@@ -774,6 +797,77 @@ class FlowLayout(QLayout):
             x += hint.width() + self._sp
             line_h = max(line_h, hint.height())
         return y + line_h - rect.y() + m.bottom()
+
+
+def _set_block_icon(lab: QLabel) -> None:
+    from .progicons import pixmap
+    lab.setPixmap(pixmap(lab.property("icon_key"), px(18)))
+
+
+def refresh_block_icons(root: QWidget) -> None:
+    """화면 배율을 바꾼 뒤 묶음 아이콘 크기 다시 맞추기."""
+    for lab in root.findChildren(QLabel, "cmdIcon"):
+        _set_block_icon(lab)
+
+
+class _Block(QFrame):
+    """버튼이 없는 묶음(체크 상자만 있는 것 등)도 버튼 묶음과 높이가 같게."""
+
+    def __init__(self):
+        super().__init__()
+        self._ref = QPushButton("가", self)   # 높이 기준 (보이지 않음)
+        self._ref.hide()
+
+    def _fit(self, s: QSize) -> QSize:
+        lay = self.layout()
+        if lay is None:
+            return s
+        m = lay.contentsMargins()
+        border = max(0, s.height() - lay.sizeHint().height())
+        return QSize(s.width(), max(s.height(), self._ref.sizeHint().height() + m.top() + m.bottom() + border))
+
+    def sizeHint(self) -> QSize:
+        return self._fit(super().sizeHint())
+
+    def minimumSizeHint(self) -> QSize:
+        return self._fit(super().minimumSizeHint())
+
+
+def block(title: str, *widgets, tip: str = "", main: bool = False, icon: str = "", tone: str = "") -> QFrame:
+    """테두리 있는 버튼 묶음: 왼쪽에 (아이콘과) 이름, 오른쪽에 버튼들. '|' 는 묶음 안의 구분선, 문자열은 흐린 글자.
+    icon = progicons의 이름, tone = 그 프로그램 색으로 살짝 물들이기 (progicons.TONES)."""
+    f = _Block()
+    f.setObjectName("cmdBlock")
+    f.setProperty("main", main)
+    if tone:
+        f.setProperty("tone", tone)
+    h = QHBoxLayout(f)
+    h.setContentsMargins(px(10 if icon else 12), px(6), px(8), px(6))
+    h.setSpacing(px(6))
+    if icon:
+        ic = QLabel()
+        ic.setObjectName("cmdIcon")
+        ic.setProperty("icon_key", icon)
+        _set_block_icon(ic)
+        if tip:
+            ic.setToolTip(tip)
+        h.addWidget(ic)
+    t = QLabel(title)
+    t.setObjectName("cmdTitle")
+    if tip:
+        t.setToolTip(tip)
+    h.addWidget(t)
+    h.addSpacing(px(4))
+    for x in widgets:
+        if x is None:
+            continue
+        if x == "|":
+            h.addSpacing(px(2))
+            h.addWidget(vline())
+            h.addSpacing(px(2))
+        else:
+            h.addWidget(muted(x) if isinstance(x, str) else x)
+    return f
 
 
 def group(*widgets, spacing: int = 6) -> QWidget:

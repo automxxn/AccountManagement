@@ -22,7 +22,7 @@ from .. import logsetup
 from ..db import RepoError
 from ..models import AGENT_KINDS, COMMAND_STATUS, GAMES, Agent
 from .common import (
-    T, FlowLayout, ToggleSwitch, button, fit_columns, group, muted, page_header, px, run_safely, style_table,
+    T, FlowLayout, ToggleSwitch, block, button, refresh_block_icons, fit_columns, group, muted, page_header, px, run_safely, style_table,
     wheel_only_when_focused, zoom_rows,
 )
 from . import sheet as _sheet
@@ -747,56 +747,66 @@ class AgentsTab(QWidget):
         hint.setWordWrap(True)
         hint.setObjectName("hintBox")
 
-        # 버튼 줄: 창이 좁으면 덩어리 단위로 다음 줄로 넘어감 (잘리지 않게)
+        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 창이 좁으면 묶음 단위로 다음 줄로 넘어감 (잘리지 않게)
+        def send(kind: str, text: str = "", kind_style: str = "", tip: str = ""):
+            return button(text or AGENT_KINDS[kind], kind_style, lambda _=False, k=kind: self._send_checked(k), tip)
+
         bar = FlowLayout(spacing=px(8))
         self.all_box = QCheckBox("전체 선택")
         self.all_box.toggled.connect(self._check_all)
-        self.sel_label = muted("선택한 컴퓨터 0대에:")
-        bar.addWidget(group(self.all_box, self.sel_label, spacing=px(12)))
-        bar.addWidget(group(*[button(AGENT_KINDS[kind], "primary" if kind.startswith("login") else "",
-                                     lambda _=False, k=kind: self._send_checked(k))
-                              for kind in ("start", "restart", "close", "login_a", "login_b")],
-                            button("중지", "danger", lambda: self._send_checked("stop"),
-                                   "하던 작업을 멈추고 기다리는 명령을 취소해요")))
+        self.sel_label = muted(self._sel_text())
+        bar.addWidget(block("보낼 컴퓨터", self.all_box, self.sel_label, icon="pc",
+                            tip="아래 버튼은 체크한 컴퓨터들에 한 번에 보내요. 체크한 게 없으면 표에서 고른 컴퓨터 1대에 보내요"))
+        bar.addWidget(block("LD CLOUD", send("start"), send("restart"), send("close"), "|",
+                            send("login_a", kind_style="primary", tip="그 컴퓨터 1자리 계정으로 로그인"),
+                            send("login_b", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), "|",
+                            send("stop", "중지", "danger", "하던 작업을 멈추고 기다리는 명령을 취소해요"),
+                            icon="ld", tone="ld", tip="클라우드 열기·재시작·닫기와 A/B 계정 로그인"))
+
         bar2 = FlowLayout(spacing=px(8))
         amp = []
-        for kind in ("amp_run", "amp_stop"):
-            b = button(AGENT_KINDS[kind], "", None, "어느 게임의 AMP인지 골라요 (실행기 [설정]에서 게임별 AMP를 정해 둬야 해요)")
+        for kind, text in (("amp_run", "실행"), ("amp_stop", "종료")):
+            b = button(text, "", None, "어느 게임의 AMP인지 골라요 (실행기 [설정]에서 게임별 AMP를 정해 둬야 해요)")
             m = QMenu(b)
             m.aboutToShow.connect(lambda k=kind, menu=m: self._fill_amp_menu(k, menu))   # 팀마다 게임이 달라서 열 때마다 채움
             b.setMenu(m)
             amp.append(b)
-        bar2.addWidget(group("다른 프로그램:", *amp,
-                             *[button(AGENT_KINDS[kind], "", lambda _=False, k=kind: self._send_checked(k))
-                               for kind in ("map_run", "map_stop")]))
+        bar2.addWidget(block("AMP", *amp, icon="amp", tone="amp", tip="게임별 AMP 실행·종료"))
+        bar2.addWidget(block("MAP", send("map_run", "실행"), send("map_stop", "종료"), icon="map", tone="map"))
         mem_tip = ("그 PC에 깔린 Mem Reduct를 실행기가 찾아서 써요 (설치 위치가 달라도 돼요).\n"
                    "메모리 정리 = Mem Reduct의 [메모리 정리] 버튼과 같은 정리예요. Mem Reduct가 꺼져 있어도 돼요 (10~30초)\n"
                    "실행기 26.12.3.1부터 돼요")
-        bar2.addWidget(group("Mem Reduct:", *[button(text, "", lambda _=False, k=kind: self._send_checked(k), mem_tip)
-                                              for kind, text in (("memreduct_run", "실행"), ("memreduct_clean", "메모리 정리"),
-                                                                 ("memreduct_stop", "종료"))]))
-        wb = button("실행기 창", "", None, "체크한 컴퓨터의 실행기 창을 화면에 띄우거나 트레이로 보내요 (그 PC에 들어가지 않아도 돼요)")
+        bar2.addWidget(block("Mem Reduct", send("memreduct_run", "실행", tip=mem_tip),
+                             send("memreduct_clean", "메모리 정리", tip=mem_tip),
+                             send("memreduct_stop", "종료", tip=mem_tip), icon="mem", tone="mem", tip=mem_tip))
+        wb = button("창", "", None, "체크한 컴퓨터의 실행기 창을 화면에 띄우거나 트레이로 보내요 (그 PC에 들어가지 않아도 돼요)")
         wm = QMenu(wb)
         wm.addAction("창 열기 (화면에 띄우기)", lambda: self._send_checked("window_show"))
         wm.addAction("트레이로 보내기 (창 숨기기)", lambda: self._send_checked("window_hide"))
         wb.setMenu(wm)
-        bar2.addWidget(group("실행기:", button("실행기 다시 켜기", "", lambda: self._send_checked("restart_agent"),
-                                              "실행기를 껐다가 다시 켜요. 새 버전이 있으면 이때 업데이트돼요"), wb))
-        bar2.addWidget(group(
-            button("선택한 컴퓨터에 같은 설정", "", self._bulk_settings,
-                   "체크한 컴퓨터들의 실행기 설정을 한 번에 똑같이 바꿔요 (열 클라우드는 제외)"),
+        launcher = block("실행기", send("restart_agent", "다시 켜기",
+                                         tip="실행기를 껐다가 다시 켜요. 새 버전이 있으면 이때 업데이트돼요"), wb,
+                             icon="agent", tone="agent", tip="각 PC의 LD CLOUD 실행기 프로그램 자체")
+
+        bar3 = FlowLayout(spacing=px(8))      # 실행기 자체와 그 설정·연결은 한 줄에
+        bar3.addWidget(launcher)
+        bar3.addWidget(block(
+            "실행기 설정",
             button("컴퓨터별 클라우드 정하기", "primary", self._clouds,
-                   "컴퓨터마다 LD 클라우드를 목록에서 골라요. 그 클라우드를 여는 실행기가 켜지면 자동으로 연결돼요")))
+                   "컴퓨터마다 LD 클라우드를 목록에서 골라요. 그 클라우드를 여는 실행기가 켜지면 자동으로 연결돼요"),
+            button("여러 대 같은 설정", "", self._bulk_settings,
+                   "체크한 컴퓨터들의 실행기 설정을 한 번에 똑같이 바꿔요 (열 클라우드는 제외)"),
+            icon="settings", tip="한 대씩 바꾸려면 표 오른쪽 [설정]"))
         manage = []
         if repo.me.can("can_link_agent"):
-            manage.append(button("선택한 컴퓨터 MAC 고정", "", self._fix_mac_checked,
+            manage.append(button("MAC 고정", "", self._fix_mac_checked,
                                  "체크한 컴퓨터에 지금 연결된 실행기 PC의 MAC을 고정해요. 그 뒤로 그 PC의 실행기는 "
                                  "다시 깔아도 항상 그 컴퓨터로 연결되고, 다른 PC 실행기는 그 컴퓨터로 자동 연결되지 않아요"))
         if repo.me.is_admin or (repo.me.can("can_link_agent") and repo.me.can("can_control_pc")):
-            manage.append(button("선택한 컴퓨터 실행기 초기화", "danger", self._reset_checked,
+            manage.append(button("실행기 초기화", "danger", self._reset_checked,
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
         if manage:
-            bar2.addWidget(group(*manage))
+            bar3.addWidget(block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결"))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
@@ -952,6 +962,7 @@ class AgentsTab(QWidget):
                             "표 밖에서 휠 = 화면 전체를 위아래로"))
         lay.addLayout(bar)
         lay.addLayout(bar2)
+        lay.addLayout(bar3)
         lay.addWidget(split, 1)
         lay.addWidget(self.pending_box)
         self._set_view(board_on, save=False)
@@ -1102,7 +1113,7 @@ class AgentsTab(QWidget):
                 tip = (f"MAC: {ag.mac or '(모름 — 예전 실행기. 다시 켜면 새 버전이 알려 줘요)'}\n"
                        + ("이 컴퓨터에 MAC 고정됨: 이 PC 실행기는 다시 깔아도 항상 이 컴퓨터로 연결돼요"
                           if pc.mac and pc.mac in ag.macs else
-                          "아직 MAC이 고정되지 않았어요. 맞는 PC면 체크하고 [선택한 컴퓨터 MAC 고정]")
+                          "아직 MAC이 고정되지 않았어요. 맞는 PC면 체크하고 연결 관리의 [MAC 고정]")
                        + f"\nWindows PC 이름: {ag.machine}\n실행기 버전: v{ag.version}")
                 if live is not None:
                     tip += "\n" + ("실시간 연결됨: 명령이 바로 전달돼요" if live else
@@ -1133,7 +1144,7 @@ class AgentsTab(QWidget):
             if pc.id == sel:
                 t.selectRow(r)
         t.blockSignals(False)
-        self.sel_label.setText(f"선택한 컴퓨터 {len(self.checked)}대에:")
+        self.sel_label.setText(self._sel_text())
         self._render_board()
         self._render_pending()
         self._render_history()
@@ -1174,6 +1185,7 @@ class AgentsTab(QWidget):
         return w
 
     def restyle(self) -> None:
+        refresh_block_icons(self)
         self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 40))
         # 글자가 잘리지 않게 내용에 맞추되, 긴 글(지금 상태, 계정, 결과)은 너무 넓어지지 않게 (전체는 툴팁)
         fit_columns(self.table, mins={0: 36, 3: 150}, caps={4: 200, 5: 260, 6: 230, 7: 230, 8: 200, 9: 320})
@@ -1192,7 +1204,7 @@ class AgentsTab(QWidget):
 
     def _toggle(self, pc_id: int, on: bool) -> None:
         (self.checked.add if on else self.checked.discard)(pc_id)
-        self.sel_label.setText(f"선택한 컴퓨터 {len(self.checked)}대에:")
+        self.sel_label.setText(self._sel_text())
         card = self.board.cards.get(pc_id)
         if card:
             card.set_checked(on)
@@ -1217,7 +1229,7 @@ class AgentsTab(QWidget):
     def _card_check(self, pc_id: int, on: bool) -> None:
         """카드에서 체크 → 표의 체크칸도 같이."""
         (self.checked.add if on else self.checked.discard)(pc_id)
-        self.sel_label.setText(f"선택한 컴퓨터 {len(self.checked)}대에:")
+        self.sel_label.setText(self._sel_text())
         for r, pc in enumerate(self.pcs):
             if pc.id == pc_id:
                 w = self.table.cellWidget(r, 0)
@@ -1259,6 +1271,10 @@ class AgentsTab(QWidget):
             self._render_history()
 
     # ---------------------------------------------------------------- 명령
+    def _sel_text(self) -> str:
+        n = len(getattr(self, "checked", ()))
+        return f"{n}대 체크함" if n else "체크 안 함 → 표에서 고른 1대"
+
     def _fill_amp_menu(self, kind: str, m: QMenu) -> None:
         m.clear()
         for g in GAMES:
@@ -1318,7 +1334,7 @@ class AgentsTab(QWidget):
         skip = [p for p in targets if not (p.id in self.agents and self.agents[p.id].mac)]
         if not ok:
             QMessageBox.information(self, "MAC 고정", "체크한 컴퓨터에 MAC을 알려 준 실행기가 없어요.\n"
-                                    "실행기가 없거나 예전 실행기예요. 예전 실행기는 [실행기 다시 켜기]를 누르면 새 버전으로 바뀌어요.")
+                                    "실행기가 없거나 예전 실행기예요. 예전 실행기는 실행기의 [다시 켜기]를 누르면 새 버전으로 바뀌어요.")
             return
         lines = "\n".join(f"  {p.no}. {p.name} ← {a.mac} ({a.machine})" for p, a in ok[:20])
         if len(ok) > 20:
@@ -1638,7 +1654,7 @@ class AgentsTab(QWidget):
                 QMessageBox.information(self, "연결", "이미 이 컴퓨터에 연결돼 있고 MAC도 고정돼 있어요.")
                 return
             if not ag.mac:
-                QMessageBox.information(self, "연결", "예전 실행기라 MAC을 몰라요. [실행기 다시 켜기]로 새 버전이 되면 MAC을 고정할 수 있어요.")
+                QMessageBox.information(self, "연결", "예전 실행기라 MAC을 몰라요. 실행기의 [다시 켜기]로 새 버전이 되면 MAC을 고정할 수 있어요.")
                 return
         elif pid in self.agents and QMessageBox.question(
                 self, "연결", "이 컴퓨터에는 이미 실행기가 있어요. 새 실행기로 바꿀까요?") != QMessageBox.Yes:
