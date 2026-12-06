@@ -379,7 +379,8 @@ AGENT_KINDS = {"start": "시작", "restart": "재시작", "close": "종료", "lo
                "amp_clear": "AMP 경로 지우기", "map_clear": "MAP 경로 지우기", "reload_devices": "기기 목록 다시 읽기",
                "find_ld": "LD CLOUD 위치 찾기", "restart_agent": "실행기 다시 켜기", "amp_find": "AMP 모두 찾기",
                "window_show": "실행기 창 열기", "window_hide": "실행기 창 트레이로",
-               "memreduct_run": "Mem Reduct 실행", "memreduct_clean": "메모리 정리", "memreduct_stop": "Mem Reduct 종료"}
+               "memreduct_run": "Mem Reduct 실행", "memreduct_clean": "메모리 정리", "memreduct_stop": "Mem Reduct 종료",
+               "login_slot": "자리 로그인"}
 COMMAND_STATUS = {"queued": "기다리는 중", "running": "실행 중", "done": "완료", "failed": "실패", "cancelled": "취소됨"}
 ONLINE_SECONDS = 90  # 마지막 연락이 이보다 오래되면 꺼진 것으로 본다
 

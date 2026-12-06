@@ -231,7 +231,9 @@ def reset_pc_launcher(repo, pc, agent: Agent | None) -> None:
 
 
 def kind_label(kind: str, arg: str = "") -> str:
-    """'AMP 실행' + 게임 → 'AMP 실행 (메랜)'"""
+    """'AMP 실행' + 게임 → 'AMP 실행 (메랜)', 자리 로그인 + '3' → '3자리 로그인'"""
+    if kind == "login_slot" and arg:
+        return f"{arg}자리 로그인"
     name = AGENT_KINDS.get(kind, kind)
     return f"{name} ({arg})" if arg else name
 
@@ -743,7 +745,7 @@ class AgentsTab(QWidget):
         self.displaced: dict[str, int] = {}         # 새 실행기로 바꾸면서 밀려난 실행기 → 밀려난 컴퓨터 id
 
         hint = QLabel("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
-                      "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
+                      "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [다른 자리] = 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
         hint.setWordWrap(True)
         hint.setObjectName("hintBox")
 
@@ -757,9 +759,14 @@ class AgentsTab(QWidget):
         self.sel_label = muted(self._sel_text())
         bar.addWidget(block("보낼 컴퓨터", self.all_box, self.sel_label, icon="pc",
                             tip="아래 버튼은 체크한 컴퓨터들에 한 번에 보내요. 체크한 게 없으면 표에서 고른 컴퓨터 1대에 보내요"))
+        more = button("다른 자리", "primary", None,
+                      "그 컴퓨터 3자리부터의 계정으로 로그인 (실행기 26.12.7.1부터 돼요)")
+        more_menu = QMenu(more)
+        more_menu.aboutToShow.connect(lambda menu=more_menu: self._fill_slot_menu(menu))   # 자리 수가 바뀔 수 있어서 열 때마다 채움
+        more.setMenu(more_menu)
         bar.addWidget(block("LD CLOUD", send("start"), send("restart"), send("close"), "|",
                             send("login_a", kind_style="primary", tip="그 컴퓨터 1자리 계정으로 로그인"),
-                            send("login_b", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), "|",
+                            send("login_b", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), more, "|",
                             send("stop", "중지", "danger", "하던 작업을 멈추고 기다리는 명령을 취소해요"),
                             icon="ld", tone="ld", tip="클라우드 열기·재시작·닫기와 A/B 계정 로그인"))
 
@@ -1282,6 +1289,20 @@ class AgentsTab(QWidget):
         m.addSeparator()
         m.addAction("게임 구분 없이 (AMP가 하나뿐일 때)" if kind == "amp_run" else "모든 AMP",
                     lambda: self._send_checked(kind, ""))
+
+    def _fill_slot_menu(self, m: QMenu) -> None:
+        """[다른 자리] 메뉴: 3자리부터 보낼 컴퓨터들 중 가장 많은 자리 수까지."""
+        m.clear()
+        targets = [p for p in self.pcs if p.id in self.checked]
+        if not targets and self.current_pc:
+            targets = [p for p in self.pcs if p.id == self.current_pc]
+        most = max((p.slot_count for p in (targets or self.pcs)), default=2)
+        if most < 3:
+            a = m.addAction("3자리 이상인 컴퓨터가 없어요")
+            a.setEnabled(False)
+            return
+        for n in range(3, most + 1):
+            m.addAction(f"{n}자리 로그인", lambda n=n: self._send_checked("login_slot", str(n)))
 
     def _send_checked(self, kind: str, arg: str = "") -> None:
         targets = [p for p in self.pcs if p.id in self.checked]

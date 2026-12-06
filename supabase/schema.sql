@@ -1319,7 +1319,7 @@ end $$;
 -- ============================================================ PC 실행기 (LD CLOUD 실행기 원격 조종)
 -- 각 PC의 실행기는 스스로 가입(역할 agent)하고, 관리자가 작업장의 컴퓨터와 연결해 준다.
 -- 명령은 pc_commands에 쌓이고 실행기가 가져가서 실행한 뒤 결과를 적는다.
--- 자리 계정의 아이디/비번은 그 PC 실행기만 열 수 있게 잠가서 pc_creds에 둔다 (1자리 = A, 2자리 = B).
+-- 자리 계정의 아이디/비번은 그 PC 실행기만 열 수 있게 잠가서 pc_creds에 둔다 (1자리 = A, 2자리 = B, 3자리부터 번호).
 create table if not exists public.agents (
     user_id     uuid primary key references public.profiles(id) on delete cascade,
     pc_id       bigint unique references public.pcs(id) on delete set null,
@@ -1397,7 +1397,8 @@ alter table public.pc_commands drop constraint if exists pc_commands_kind_check;
 alter table public.pc_commands add constraint pc_commands_kind_check check (kind in ('start', 'restart', 'close', 'login_a', 'login_b', 'stop',
                                         'amp_run', 'amp_stop', 'map_run', 'map_stop', 'amp_folder', 'map_folder',
                                         'amp_clear', 'map_clear', 'reload_devices', 'find_ld', 'restart_agent', 'amp_find',
-                                        'window_show', 'window_hide', 'memreduct_run', 'memreduct_clean', 'memreduct_stop'));
+                                        'window_show', 'window_hide', 'memreduct_run', 'memreduct_clean', 'memreduct_stop',
+                                        'login_slot'));   -- login_slot: arg = 자리 번호 (3자리부터 로그인)
 
 -- LD 클라우드 표기 '이름 #ID' 나누기
 create or replace function public._cloud_id(c text) returns text

@@ -726,19 +726,21 @@ class CloudRepository:
         self._rpc("set_agent_settings", {"p_pc": pc_id, "p": settings})
 
     def sync_pc_creds(self) -> int:
-        """연결된 PC 실행기에 그 컴퓨터 1·2자리 계정(A·B)을 그 PC만 열 수 있게 잠가서 올린다. 올린/지운 수."""
+        """연결된 PC 실행기에 그 컴퓨터 모든 자리 계정(1자리 = A, 2자리 = B, 3자리부터 번호)을 그 PC만 열 수 있게 잠가서 올린다.
+        올린/지운 수. 예전 실행기는 3자리부터는 받아도 무시한다."""
         if not (self.me.is_admin or self.me.can("can_control_pc") or self.me.can("can_link_agent")) or not self.ciphers:
             return 0
         agents = [a for a in self.list_agents() if a.pc_id and a.public_key]
         if not agents:
             return 0
         pc_ids = ",".join(str(a.pc_id) for a in agents)
-        pcs = {r["id"]: r["team_id"] for r in self._get("pcs", {"select": "id,team_id", "id": f"in.({pc_ids})"})}
+        pc_rows = self._get("pcs", {"select": "id,team_id,slot_count", "id": f"in.({pc_ids})"})
+        pcs = {r["id"]: r["team_id"] for r in pc_rows}
+        counts = {r["id"]: r.get("slot_count") or 2 for r in pc_rows}
         have = {(r["pc_id"], r["slot"]): r["fingerprint"]
                 for r in self._get("pc_creds", {"select": "pc_id,slot,fingerprint", "pc_id": f"in.({pc_ids})"})}
         slots = {(r["pc_id"], r["slot"]): r["account_id"]
-                 for r in self._get("assignments", {"select": "pc_id,slot,account_id", "pc_id": f"in.({pc_ids})"})
-                 if r["slot"] in (1, 2)}
+                 for r in self._get("assignments", {"select": "pc_id,slot,account_id", "pc_id": f"in.({pc_ids})"})}
         acc_ids = ",".join(str(a) for a in set(slots.values())) or "0"
         accs = {r["id"]: r for r in self._get("accounts", {
             "select": "id,team_id,provider,login_id,password,version", "id": f"in.({acc_ids})"})}
@@ -750,7 +752,9 @@ class CloudRepository:
             cipher = self.ciphers.get(team)
             if cipher is None:
                 continue
-            for slot in (1, 2):
+            # 자리 수만큼 + 자리 수를 줄였을 때 남은 예전 자리 (지우려고)
+            all_slots = set(range(1, counts.get(ag.pc_id, 2) + 1)) | {s for (p, s) in have if p == ag.pc_id}
+            for slot in sorted(all_slots):
                 assigned = slots.get((ag.pc_id, slot))
                 acc = accs.get(assigned)
                 old = have.get((ag.pc_id, slot))
