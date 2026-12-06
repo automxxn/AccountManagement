@@ -861,8 +861,10 @@ class WorkplaceTab(QWidget):
                            lambda: self.open_slot(*self.selected)))
         acts = QHBoxLayout()
         acts.addWidget(button("다른 자리로 옮기기", "", lambda: self._move(a, pc.id, slot)), 1)
-        acts.addWidget(button("자리에서 빼기", "danger", lambda: self._unassign(a, pc.id, slot)), 1)
-        L.addLayout(acts)
+        acts.addWidget(button("다른 자리로 복사", "", lambda: self._copy(a, pc.id, slot),
+                              "이 계정을 이 컴퓨터의 빈 자리에 다른 용도(게임)로 하나 더 넣어요. 지금 자리는 그대로예요."), 1)
+        L.addLayout(acts)   # 패널이 좁아서 빼기는 아랫줄에
+        L.addWidget(button("자리에서 빼기", "danger", lambda: self._unassign(a, pc.id, slot)))
 
     def _render_picker(self) -> None:
         L = self.panel_lay
@@ -1081,6 +1083,43 @@ class WorkplaceTab(QWidget):
             self.selected = (p.id, i)
             self._redraw()
             self._server("다른 자리로 옮기기", self.repo.move, a.id, p.id, i, pc_id, slot)
+
+    def _copy(self, a: Account, pc_id: int, slot: int) -> None:
+        """같은 계정을 같은 컴퓨터의 빈 자리에 다른 용도로 하나 더 넣기 (지금 자리는 그대로)."""
+        here = self._at(a, pc_id, slot)
+        pc = self._pc(pc_id)
+        if here is None or pc is None:
+            return
+        if not here.game:
+            QMessageBox.information(self, "복사", f"먼저 {slot}자리의 용도(게임)를 정해 주세요.\n"
+                                    "같은 계정은 용도가 서로 달라야 다른 자리에 또 넣을 수 있어요.")
+            return
+        empties = [i for i, x in enumerate(pc.slots, start=1) if x is None]
+        if not empties:
+            QMessageBox.information(self, "복사", "같은 계정은 한 컴퓨터 안에서만 복사할 수 있는데,\n"
+                                    "이 컴퓨터에 빈 자리가 없어요. 자리를 먼저 늘려 주세요.")
+            return
+        used = {x.game for x in a.locations}
+        games = [g for g in GAMES if g not in used]
+        if not games:
+            QMessageBox.information(self, "복사", "이 계정은 이미 모든 용도(" + ", ".join(GAMES) + ")로 들어가 있어요.")
+            return
+        labels = [f"{pc.no}번 컴퓨터 {i}자리" for i in empties]
+        choice, ok = QInputDialog.getItem(self, "다른 자리로 복사", f"{a.login_id} 계정을 하나 더 넣을 자리", labels, 0, False)
+        if not ok:
+            return
+        target = empties[labels.index(choice)]
+        game, ok = QInputDialog.getItem(self, "다른 자리로 복사", f"{target}자리에서 쓸 용도(게임)", games, 0, False)
+        if not ok:
+            return
+        why = place_violation(a, game, pc_id, list(self.accs.values()))
+        if why:
+            QMessageBox.information(self, "복사", why)
+            return
+        self._put_local(pc_id, target, a.id, game)
+        self.selected = (pc_id, target)
+        self._redraw()
+        self._server("다른 자리로 복사", self.repo.assign, pc_id, target, a.id, game)
 
     def swap_slots(self, pc_id: int, a: int, b: int) -> None:
         """한 컴퓨터 안에서 두 자리를 서로 바꾼다. 고른 자리에 계정이 있었으면 그 계정을 따라 선택도 옮긴다."""
