@@ -19,21 +19,83 @@ CARD_W = 236   # 가로 '자동'일 때 카드 하나의 대략 폭 (화면 배�
 
 
 class ElidedLabel(QLabel):
-    """칸보다 긴 글은 '…'로 줄여서 한 줄로 (전체는 툴팁)."""
+    """칸보다 긴 글은 줄여서 보여 줌 (전체는 툴팁).
+    lines=2면 한 줄에 안 들어갈 때 두 줄까지 쓰고, 그래도 넘치면 끝을 '…'로."""
 
-    def __init__(self, text: str = "", name: str = ""):
+    def __init__(self, text: str = "", name: str = "", lines: int = 1):
         super().__init__(text)
         if name:
             self.setObjectName(name)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.max_lines = max(1, lines)
+        self._n = 1
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed if lines > 1 else QSizePolicy.Preferred)
         self.setMinimumWidth(1)
+
+    def _lines(self, w: int) -> list[str]:
+        fm = self.fontMetrics()
+        text = " ".join(self.text().split("\n"))
+        if w <= 0 or self.max_lines == 1 or fm.horizontalAdvance(text) <= w:
+            return [fm.elidedText(text, Qt.ElideRight, max(w, 1))]
+        lo, hi = 1, len(text)            # 첫 줄에 들어가는 가장 긴 앞부분
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fm.horizontalAdvance(text[:mid]) <= w:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = lo
+        sp = text.rfind(" ", 0, cut + 1)  # 되도록 띄어쓰기에서 나눔
+        if sp > cut // 2:
+            cut = sp
+        return [text[:cut].rstrip(), fm.elidedText(text[cut:].lstrip(), Qt.ElideRight, w)]
+
+    def _relayout(self) -> None:
+        if self.max_lines == 1:
+            return
+        n = len(self._lines(self.contentsRect().width()))
+        if n != self._n:
+            self._n = n
+            self.updateGeometry()
+            w = self.parentWidget()   # 자리 칸 → 카드 → 카드판까지 높이를 다시 계산하게
+            for _ in range(3):
+                if w is None:
+                    break
+                w.updateGeometry()
+                w = w.parentWidget()
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        if self.max_lines > 1:
+            m = self.contentsMargins()
+            s.setHeight(self._n * self.fontMetrics().lineSpacing() + m.top() + m.bottom())
+        return s
+
+    def minimumSizeHint(self):
+        s = super().minimumSizeHint()
+        if self.max_lines > 1:
+            s.setHeight(self.sizeHint().height())
+        return s
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._relayout()
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._relayout()
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setPen(self.palette().color(self.foregroundRole()))
         r = self.contentsRect()
-        p.drawText(r, int(Qt.AlignLeft | Qt.AlignVCenter),
-                   self.fontMetrics().elidedText(self.text(), Qt.ElideRight, r.width()))
+        lines = self._lines(r.width())
+        if len(lines) == 1:
+            p.drawText(r, int(Qt.AlignLeft | Qt.AlignVCenter), lines[0])
+            return
+        ls = self.fontMetrics().lineSpacing()
+        top = r.top() + max(0, (r.height() - ls * len(lines)) // 2)
+        for i, t in enumerate(lines):
+            p.drawText(r.left(), top + i * ls, r.width(), ls, int(Qt.AlignLeft | Qt.AlignVCenter), t)
 
 
 def _repolish(w: QWidget, **props) -> None:
@@ -160,8 +222,8 @@ class SlotTile(QFrame):
         v.setContentsMargins(px(5), px(5), px(5), px(5))
         v.setSpacing(px(2))
         self.portrait = Portrait(card, slot)
-        self.nick = ElidedLabel("", "cardAcc")
-        self.sub = ElidedLabel("", "cardSmall")
+        self.nick = ElidedLabel("", "cardAcc", lines=2)
+        self.sub = ElidedLabel("", "cardSmall", lines=2)
         v.addWidget(self.portrait)
         v.addWidget(self.nick)
         v.addWidget(self.sub)
@@ -221,14 +283,14 @@ class PcCard(QFrame):
         self.tiles: list[SlotTile] = []
         v.addLayout(self.slot_grid)
 
-        self.now = ElidedLabel()
+        self.now = ElidedLabel(lines=2)
         v.addWidget(self.now)
         line = QFrame()
         line.setObjectName("cardLine")
         line.setFixedHeight(1)
         v.addWidget(line)
-        self.last = ElidedLabel("", "cardSmall")
-        self.res = ElidedLabel("", "cardSmall")
+        self.last = ElidedLabel("", "cardSmall", lines=2)
+        self.res = ElidedLabel("", "cardSmall", lines=2)
         v.addWidget(self.last)
         v.addWidget(self.res)
 
@@ -368,8 +430,8 @@ class PcBoard(QScrollArea):
             return
         old = max(self._cols, 1)
         self._cols = n
-        while self.grid.count():
-            self.grid.takeAt(0)
+        for card in self.cards.values():   # removeWidget은 배치 항목까지 지움 (takeAt만 하면 예전 항목이 남아 높이가 안 바뀜)
+            self.grid.removeWidget(card)
         for c in range(max(old, n)):
             self.grid.setColumnStretch(c, 1 if c < n else 0)
         for i, pid in enumerate(self.order):

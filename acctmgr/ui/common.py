@@ -5,7 +5,7 @@ from PySide6.QtCore import Property, QEasingCurve, QEvent, QObject, QPoint, QPro
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton, QStyle,
-    QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QToolTip, QVBoxLayout, QWidget,
 )
 
 from ..db import RepoError
@@ -32,11 +32,11 @@ THEMES = {
     "dark": {
         "bg": "#15171B", "surface": "#1E2127", "surface2": "#23272E", "hover": "#2A2F37", "pressed": "#323842",
         "line": "#2E333B", "grid": "#2A2E35", "input_border": "#3A404A",
-        "ink": "#E6E8EB", "ink2": "#C3C8CF", "muted": "#98A0AB", "faint": "#6E7681",
+        "ink": "#D3D7DD", "ink2": "#B3B9C2", "muted": "#98A0AB", "faint": "#6E7681",
         "accent": "#3B82F6", "accent_hover": "#2563EB", "accent_text": "#6CC4FF", "accent_soft": "#1E2B45",
         "accent_soft2": "#1B2436", "accent_line": "#3B5A92", "disabled_accent": "#2C3E63",
         "danger": "#F87171", "danger_soft": "#3A1F22", "danger_line": "#7F3A3A",
-        "success": "#4ADE80", "chip_on_bg": "#E6E8EB", "chip_on_fg": "#15171B",
+        "success": "#4ADE80", "chip_on_bg": "#D3D7DD", "chip_on_fg": "#15171B",
         "slot_empty": "#1A1D22", "slot_empty_line": "#3F4650", "slot_locked": "#22262C", "slotno_bg": "#2E333B",
         "scroll": "#3A404A", "scroll_hover": "#4C535E", "alt_row": "#22252B", "header": "#23272E",
         "header_ink": "#B4BBC4", "selection": "#2C4A80",
@@ -161,13 +161,13 @@ def build_style() -> str:
     chevron_up = _chevron_up_icon(c["muted"])
     calendar = _calendar_icon(c["muted"])
     return f"""
-QWidget {{ font-family: "Malgun Gothic"; font-size: {p(13)}px; color: {c['ink']}; }}
+QWidget {{ font-family: "Malgun Gothic"; font-size: {p(14)}px; color: {c['ink']}; }}
 QMainWindow, QWidget#page, QDialog {{ background: {c['bg']}; }}
 QToolTip {{ background: {c['ink']}; color: {c['bg']}; border: none; padding: 4px 8px; }}
 
 QFrame#sidebar {{ background: {c['surface']}; border-right: 1px solid {c['line']}; }}
-QLabel#appTitle {{ font-size: {p(16)}px; font-weight: bold; }}
-QLabel#appVersion {{ color: {c['muted']}; font-size: {p(11)}px; }}
+QLabel#appTitle {{ font-size: {p(17)}px; font-weight: bold; }}
+QLabel#appVersion {{ color: {c['muted']}; font-size: {p(12)}px; }}
 QListWidget#nav {{ border: none; background: transparent; outline: 0; }}
 QListWidget#nav::item {{ padding: {p(10)}px {p(12)}px; margin: 1px 0; border-radius: 8px; color: {c['ink2']}; }}
 QListWidget#nav::item:selected {{ background: {c['accent_soft']}; color: {c['accent_text']}; font-weight: bold; }}
@@ -176,14 +176,14 @@ QFrame#userBox, QFrame#prefBox {{ background: {c['surface2']}; border: 1px solid
 
 QLabel#pageTitle {{ font-size: {p(22)}px; font-weight: bold; }}
 QLabel#pageSub {{ color: {c['muted']}; }}
-QLabel#sectionTitle {{ color: {c['muted']}; font-size: {p(12)}px; font-weight: bold; padding-top: 6px; }}
-QLabel#muted {{ color: {c['muted']}; font-size: {p(12)}px; }}
-QLabel#faint {{ color: {c['faint']}; font-size: {p(12)}px; }}
+QLabel#sectionTitle {{ color: {c['muted']}; font-size: {p(13)}px; font-weight: bold; padding-top: 6px; }}
+QLabel#muted {{ color: {c['muted']}; font-size: {p(13)}px; }}
+QLabel#faint {{ color: {c['faint']}; font-size: {p(13)}px; }}
 QLabel#help {{ color: {c['ink2']}; }}
-QLabel#title {{ font-size: {p(15)}px; font-weight: bold; }}
+QLabel#title {{ font-size: {p(16)}px; font-weight: bold; }}
 QLabel#hintBox {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 10px;
     padding: {p(12)}px {p(14)}px; color: {c['ink2']}; }}
-QLabel#emptyText {{ color: {c['muted']}; font-size: {p(14)}px; padding: {p(40)}px; }}
+QLabel#emptyText {{ color: {c['muted']}; font-size: {p(15)}px; padding: {p(40)}px; }}
 
 QPushButton, QToolButton {{ background: {c['surface']}; border: 1px solid {c['input_border']}; border-radius: 7px;
     padding: {p(6)}px {p(12)}px; color: {c['ink']}; }}
@@ -253,7 +253,7 @@ QHeaderView::section {{ background: {c['header']}; border: none; border-bottom: 
 QTableCornerButton::section {{ background: {c['header']}; border: none; }}
 
 QFrame#card, QFrame#panel, QFrame#statCard {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 12px; }}
-QLabel#statLabel {{ color: {c['muted']}; font-size: {p(12)}px; }}
+QLabel#statLabel {{ color: {c['muted']}; font-size: {p(13)}px; }}
 QLabel#statValue {{ font-size: {p(24)}px; font-weight: bold; }}
 QLabel#statValue[tone="accent"] {{ color: {c['accent_text']}; }}
 QLabel#statValue[tone="success"] {{ color: {c['success']}; }}
@@ -263,7 +263,7 @@ QFrame#vline {{ background: {c['line']}; max-width: 1px; min-width: 1px; border:
 QFrame#cmdBlock {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 10px; }}
 QFrame#cmdBlock[main="true"] {{ border-color: {c['accent_line']}; }}
 QFrame#cmdBlock QFrame#vline {{ margin: {p(3)}px 0; }}
-QLabel#cmdTitle {{ font-weight: bold; font-size: {p(12)}px; }}
+QLabel#cmdTitle {{ font-weight: bold; font-size: {p(13)}px; }}
 QFrame#cmdBlock[main="true"] QLabel#cmdTitle {{ color: {c['accent_text']}; }}
 {_tone_rules()}
 
@@ -277,27 +277,27 @@ QFrame#pcCard[checked="true"] {{ border-color: {c['accent']}; background: {c['ac
 QFrame#cardSlot {{ background: {c['surface2']}; border: 1px solid {c['line']}; border-radius: 8px; }}
 QFrame#pcCard[off="true"] QFrame#cardSlot {{ background: {c['slot_empty']}; }}
 QFrame#cardLine {{ background: {c['line']}; border: none; }}
-QLabel#cardNo {{ font-size: {p(16)}px; font-weight: bold; color: {c['accent_text']}; }}
+QLabel#cardNo {{ font-size: {p(17)}px; font-weight: bold; color: {c['accent_text']}; }}
 QFrame#pcCard[off="true"] QLabel#cardNo {{ color: {c['muted']}; }}
-QLabel#cardName {{ font-size: {p(14)}px; font-weight: bold; }}
-QLabel#cardTag {{ color: {c['muted']}; font-size: {p(11)}px; font-weight: bold; }}
-QLabel#cardAcc {{ font-size: {p(13)}px; }}
-QLabel#cardSmall {{ font-size: {p(12)}px; }}
-QPushButton#cardBtn {{ padding: {p(2)}px {p(8)}px; font-size: {p(12)}px; border-radius: 6px; }}
-QLabel#pcName {{ font-size: {p(15)}px; font-weight: bold; }}
+QLabel#cardName {{ font-size: {p(15)}px; font-weight: bold; }}
+QLabel#cardTag {{ color: {c['muted']}; font-size: {p(12)}px; font-weight: bold; }}
+QLabel#cardAcc {{ font-size: {p(14)}px; }}
+QLabel#cardSmall {{ font-size: {p(13)}px; }}
+QPushButton#cardBtn {{ padding: {p(2)}px {p(8)}px; font-size: {p(13)}px; border-radius: 6px; }}
+QLabel#pcName {{ font-size: {p(16)}px; font-weight: bold; }}
 QFrame#slot {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 9px; }}
 QFrame#slot:hover {{ border-color: {c['faint']}; }}
 QFrame#slot[empty="true"] {{ background: {c['slot_empty']}; border: 1px dashed {c['slot_empty_line']}; }}
 QFrame#slot[empty="true"]:hover {{ border-color: {c['accent']}; background: {c['accent_soft2']}; }}
 QFrame#slot[locked="true"] {{ background: {c['slot_locked']}; border: 1px solid {c['line']}; }}
 QFrame#slot[selected="true"] {{ border: 2px solid {c['accent']}; background: {c['accent_soft2']}; }}
-QLabel#slotNo {{ background: {c['slotno_bg']}; color: {c['header_ink']}; border-radius: {p(9)}px; font-size: {p(11)}px;
+QLabel#slotNo {{ background: {c['slotno_bg']}; color: {c['header_ink']}; border-radius: {p(9)}px; font-size: {p(12)}px;
     font-weight: bold; min-width: {p(18)}px; max-width: {p(18)}px; min-height: {p(18)}px; max-height: {p(18)}px;
     qproperty-alignment: AlignCenter; }}
-QLabel#owner {{ font-size: {p(14)}px; font-weight: bold; }}
-QLabel#slotHint {{ color: {c['accent_text']}; font-size: {p(13)}px; }}
-QLabel#slotLocked {{ color: {c['muted']}; font-size: {p(13)}px; }}
-QLabel#slotChars {{ font-size: {p(12)}px; }}
+QLabel#owner {{ font-size: {p(15)}px; font-weight: bold; }}
+QLabel#slotHint {{ color: {c['accent_text']}; font-size: {p(14)}px; }}
+QLabel#slotLocked {{ color: {c['muted']}; font-size: {p(14)}px; }}
+QLabel#slotChars {{ font-size: {p(13)}px; }}
 QLabel#slotChars[empty="true"] {{ color: {c['faint']}; }}
 QListWidget#pickList {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 10px; outline: 0; color: {c['ink']}; }}
 QListWidget#pickList::item {{ padding: {p(8)}px {p(10)}px; border-bottom: 1px solid {c['grid']}; }}
@@ -355,7 +355,7 @@ def badge(text: str, kind: str) -> QLabel:
     bg, fg = THEMES[_state["theme"]]["badge"].get(kind, THEMES[_state["theme"]]["badge"]["info"])
     lab = QLabel(text)
     lab.setStyleSheet(f"background:{bg}; color:{fg}; border-radius:5px; padding:{px(2)}px {px(7)}px; "
-                      f"font-size:{px(11)}px; font-weight:bold;")
+                      f"font-size:{px(12)}px; font-weight:bold;")
     lab.setAlignment(Qt.AlignCenter)
     return lab
 
@@ -538,6 +538,19 @@ class GridDelegate(QStyledItemDelegate):
 
     PAD = 12  # 칸 안쪽 좌우 여백 (배율 적용 전)
 
+    def helpEvent(self, event, view, option, index):
+        """칸이 좁아 '…'로 줄어든 글은 마우스를 올리면 전체를 보여 준다 (칸에 따로 정한 설명이 없을 때)."""
+        if event.type() == QEvent.ToolTip and not index.data(Qt.ToolTipRole) and not index.data(USES_ROLE):
+            text = index.data(Qt.DisplayRole)
+            if text:
+                text = str(text)
+                f = index.data(Qt.FontRole) or option.font
+                need = max(QFontMetrics(f).horizontalAdvance(t) for t in text.splitlines()) + 2 * px(self.PAD)
+                if need > option.rect.width():
+                    QToolTip.showText(event.globalPos(), text, view)
+                    return True
+        return super().helpEvent(event, view, option, index)
+
     def sizeHint(self, option, index):
         s = super().sizeHint(option, index)
         uses = index.data(USES_ROLE)
@@ -623,7 +636,25 @@ def style_table(table: QTableWidget) -> None:
     """모든 표에 같은 모양: 단색 배경 + 직접 그리는 구분선."""
     table.setShowGrid(False)
     table.setAlternatingRowColors(False)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.ElideRight)
     table.setItemDelegate(GridDelegate(table))
+
+
+def fit_rows(table, base: int) -> None:
+    """줄 높이: 기본 base(px, 배율 적용된 값), 여러 줄 글('\n')이 든 줄은 그 줄 수가 다 보이게."""
+    from PySide6.QtGui import QFontMetrics
+    table.ensurePolished()
+    ls = QFontMetrics(table.font()).lineSpacing()
+    for r in range(table.rowCount()):
+        lines = 1
+        for c in range(table.columnCount()):
+            it = table.item(r, c)
+            if it is not None and it.text():
+                lines = max(lines, it.text().count("\n") + 1)
+        want = max(base, lines * ls + px(12))
+        if table.rowHeight(r) != want:
+            table.setRowHeight(r, want)
 
 
 def page() -> tuple[QWidget, QVBoxLayout]:
@@ -727,7 +758,9 @@ def fit_columns(table, mins: dict | None = None, caps: dict | None = None) -> No
         for r in range(table.rowCount()):
             it = table.item(r, c)
             if it is not None and it.text():
-                w = max(w, max(cfm.horizontalAdvance(line) for line in it.text().split("\n")) + px(40))
+                f = it.data(Qt.FontRole)
+                fm = QFontMetrics(f) if f is not None else cfm
+                w = max(w, max(fm.horizontalAdvance(line) for line in it.text().split("\n")) + px(40))
             cw = table.cellWidget(r, c)
             if cw is not None:
                 w = max(w, cw.sizeHint().width() + px(6))

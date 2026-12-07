@@ -55,7 +55,7 @@ class HistoryTab(QWidget):
         lay.addWidget(muted("표 크기: Ctrl+휠로 조절, 휠 버튼을 누른 채 끌면 이동"))
 
     def restyle(self) -> None:
-        self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 34))
+        self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 36))
         self.table.resizeColumnsToContents()
 
     def refresh(self) -> None:

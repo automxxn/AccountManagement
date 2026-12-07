@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import html
+import json
 
 from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen
@@ -20,6 +21,7 @@ from .common import (
     page_header, px, run_safely, style_table, use_chips, vline,
 )
 from .bg import bg
+from .connect import settings
 from .dialogs import AccountDialog, CharacterDialog, PcDialog
 from .sheet import (
     ACC_CHAR, ACC_FLAG, ACCOUNT_COLUMNS, GROUP_END_ROLE, ID_ROLE, USE_COL, CharClicks, SheetNav, cap_widths, fill_account_cells,
@@ -125,8 +127,8 @@ class BlockTable(QTableWidget):
         cols = [c for c in range(self.columnCount()) if not self.isColumnHidden(c)]
         if not cols or not self.blocks:
             return
-        left = self.columnViewportPosition(cols[0])
-        right = self.columnViewportPosition(cols[-1]) + self.columnWidth(cols[-1])
+        left = min(self.columnViewportPosition(c) for c in cols)
+        right = max(self.columnViewportPosition(c) + self.columnWidth(c) for c in cols)
         p = QPainter(self.viewport())
         p.setRenderHint(QPainter.Antialiasing)
         bg = QColor(T("bg"))
@@ -228,6 +230,12 @@ class WorkplaceTab(QWidget):
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setStretchLastSection(True)
         hh.setDefaultAlignment(Qt.AlignCenter)
+        # 열 제목을 끌어서 순서를 바꿀 수 있다 (컴퓨터 정보 열끼리, 계정 열끼리). 순서는 이 PC에 기억
+        hh.setSectionsMovable(True)
+        hh.sectionMoved.connect(self._col_moved)
+        hh.setContextMenuPolicy(Qt.CustomContextMenu)
+        hh.customContextMenuRequested.connect(self._header_menu)
+        hh.setToolTip("열 제목을 끌어서 순서를 바꿀 수 있어요 (번호·상태 열은 고정) · 오른쪽 클릭: 처음 순서로")
         self.table.cellClicked.connect(self._cell_clicked)
         self.table.cellDoubleClicked.connect(self._cell_double_clicked)
         self.table.setMouseTracking(True)
@@ -449,6 +457,7 @@ class WorkplaceTab(QWidget):
         if t.columnCount() != len(all_headers()):
             t.setColumnCount(len(all_headers()))
         t.setHorizontalHeaderLabels(all_headers())
+        self._apply_col_order()
         t.setRowCount(sum(len(pc.slots) for pc in pcs) + len(pcs))
         bold = self.nav.bold_font()
         no_font = QFont(bold)
@@ -457,7 +466,7 @@ class WorkplaceTab(QWidget):
         can_edit = self._can_edit_pc()
         can_char = self.repo.me.can("can_edit_account")
         ncols = t.columnCount()
-        row_h = px(36 * self.nav.zoom)
+        row_h = px(38 * self.nav.zoom)
         self._row_map = []
         r = 0
         blocks = []
@@ -535,6 +544,62 @@ class WorkplaceTab(QWidget):
         else:
             self.count_label.setText("조건에 맞는 컴퓨터가 없어요." if self.pcs else
                                      "아직 컴퓨터가 없어요. 엑셀을 가져오거나 컴퓨터를 추가하세요.")
+
+    # ---- 열 순서 (작업장 표) ----
+    # 번호(0)·자리(OFF-1)·상태(OFF)는 제자리에 둔다: 합친 칸(빈 줄, '비어 있음')이 그 열에서 시작하기 때문
+    COL_ORDER_KEY = "work_col_order"
+
+    def _movable_groups(self) -> list[range]:
+        return [range(1, OFF - 1), range(OFF + 1, len(all_headers()))]
+
+    def _saved_order(self) -> list[str]:
+        try:
+            v = json.loads(settings().value(self.COL_ORDER_KEY, "") or "[]")
+            return [x for x in v if isinstance(x, str)]
+        except (ValueError, TypeError):
+            return []
+
+    def _apply_col_order(self) -> None:
+        """기억해 둔 열 순서(제목 이름)를 지금 열에 적용. 새로 생긴 열은 원래 앞 열 바로 뒤에."""
+        hh = self.table.horizontalHeader()
+        names = all_headers()
+        saved = {n: i for i, n in enumerate(self._saved_order())}
+        want = list(range(len(names)))
+        for g in self._movable_groups():
+            key, prev = {}, -1.0
+            for c in g:
+                prev = float(saved[names[c]]) if names[c] in saved else prev + 0.001
+                key[c] = prev
+            want[g.start:g.stop] = sorted(g, key=lambda c: (key[c], c))
+        hh.blockSignals(True)
+        for v, logical in enumerate(want):
+            cur = hh.visualIndex(logical)
+            if cur != v:
+                hh.moveSection(cur, v)
+        hh.blockSignals(False)
+
+    def _col_moved(self, logical: int, old_v: int, new_v: int) -> None:
+        hh = self.table.horizontalHeader()
+        ok = any(logical in g and new_v in g for g in self._movable_groups())
+        if not ok:   # 다른 묶음으로 넘어가거나 고정 열을 옮기면 되돌림
+            hh.blockSignals(True)
+            hh.moveSection(new_v, old_v)
+            hh.blockSignals(False)
+            self.count_label.setText("번호·자리·상태 열은 고정이고, 컴퓨터 정보 열과 계정 열은 서로 섞을 수 없어요.")
+            return
+        names = all_headers()
+        settings().setValue(self.COL_ORDER_KEY, json.dumps(
+            [names[hh.logicalIndex(v)] for v in range(hh.count())], ensure_ascii=False))
+        self.table.viewport().update()
+
+    def _header_menu(self, pos) -> None:
+        m = QMenu(self)
+        a = m.addAction("열 순서 처음대로")
+        a.setEnabled(bool(self._saved_order()))
+        if m.exec(self.table.horizontalHeader().mapToGlobal(pos)) is a:
+            settings().remove(self.COL_ORDER_KEY)
+            self._apply_col_order()
+            self.table.viewport().update()
 
     def _cell_clicked(self, r: int, c: int) -> None:
         if r >= len(self._row_map) or not self._row_map[r]:

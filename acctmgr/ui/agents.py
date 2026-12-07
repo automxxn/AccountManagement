@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime, timezone
 
@@ -12,7 +13,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QMenu,
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QLineEdit,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLineEdit,
     QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
@@ -22,7 +23,7 @@ from .. import logsetup
 from ..db import RepoError
 from ..models import AGENT_KINDS, COMMAND_STATUS, GAMES, Agent
 from .common import (
-    T, FlowLayout, ToggleSwitch, block, button, refresh_block_icons, fit_columns, group, muted, page_header, px, run_safely, style_table,
+    T, FlowLayout, ToggleSwitch, block, button, refresh_block_icons, fit_columns, fit_rows, group, muted, page_header, px, run_safely, style_table,
     wheel_only_when_focused, zoom_rows,
 )
 from . import sheet as _sheet
@@ -32,6 +33,56 @@ from .pcboard import PcBoard
 from .sheet import SheetNav
 
 COLS = ["", "번호", "컴퓨터", "실행기", "실행기 팀 (코드)", "지금 상태", "A (1자리)", "B (2자리)", "마지막 명령", "결과", ""]
+SLOT_COL = 6               # 자리 계정 열이 시작하는 곳 (1자리부터 그 컴퓨터들의 가장 많은 자리 수만큼)
+MAX_SLOT_SETTING = 10      # 실행기가 자리별 설정(로그인 전 재시작·단축키)을 받는 마지막 자리
+SLOT3_VERSION = "26.12.7.1"        # 3자리부터 계정을 받는 실행기
+SLOT_SETTING_VERSION = "26.12.8.2"  # 3자리부터 재시작·단축키, '실행기에 들어 있음' 확인
+REBOOT_VERSION = "26.12.8.2"        # PC 재부팅 명령을 아는 실행기
+
+
+def table_cols(n: int) -> list[str]:
+    return COLS[:SLOT_COL] + [slot_col_name(i) for i in range(1, n + 1)] + COLS[SLOT_COL + 2:]
+
+
+def slot_col_name(n: int) -> str:
+    return "A (1자리)" if n == 1 else "B (2자리)" if n == 2 else f"{n}자리"
+
+
+def slot_key(n: int) -> str:
+    """설정 키 이름: 1자리 = a, 2자리 = b, 3자리부터 숫자 (restart_before_a, hk_3 …)"""
+    return "a" if n == 1 else "b" if n == 2 else str(n)
+
+
+def slot_name(n: int) -> str:
+    return "1자리(A)" if n == 1 else "2자리(B)" if n == 2 else f"{n}자리"
+
+
+def ver_at_least(v: str, need: str) -> bool:
+    def parse(x):
+        return tuple(int(p) if p.isdigit() else 0 for p in (x or "0").split("."))
+    return parse(v) >= parse(need)
+
+
+def id_fp(login_id: str) -> str:
+    """실행기가 알려 주는 자리 아이디 지문과 같은 방식 (SHA-256 앞 12자리, 아이디 자체는 안 오감)."""
+    return hashlib.sha256((login_id or "").encode("utf-8")).hexdigest()[:12]
+
+
+def slot_state(agent: Agent | None, n: int, acc) -> tuple[str, str]:
+    """작업장 n자리 계정이 그 PC 실행기에 들어가 있는지. (종류, 설명)
+    종류: ok 들어 있음 / wait 보내는 중 / off 실행기 꺼짐 / unknown 예전 실행기라 확인 못 함 / update 업데이트 필요 / none 실행기 없음"""
+    if agent is None:
+        return "none", "실행기 없음 — 연결되면 자동으로 보내요"
+    if n >= 3 and not ver_at_least(agent.version, SLOT3_VERSION):
+        return "update", f"실행기 업데이트 필요 (3자리부터는 {SLOT3_VERSION} 이상). [실행기 다시 켜기]로 업데이트"
+    have = (agent.state or {}).get("slot_ids")
+    if not isinstance(have, dict):
+        return "unknown", "자동으로 보내요 (예전 실행기라 들어갔는지 확인은 못 해요)"
+    if have.get(str(n)) == id_fp(acc.login_id):
+        return "ok", "실행기에 들어 있음 — 이 계정으로 로그인해요"
+    if not agent.online:
+        return "off", "실행기가 꺼져 있어요 — 켜지면 자동으로 받아요"
+    return "wait", "실행기로 보내는 중 (몇 초 뒤 자동으로 들어가요)"
 REFRESH_MS = 4000
 
 # 실행기 설정 항목 (키, 이름, 기본값)
@@ -46,7 +97,7 @@ CHECK_TIPS = {
                  "끄면: Tailscale은 건드리지 않고 바로 켜요 (다른 VPN을 쓰는 컴퓨터)\n"
                  "실행기 26.11.30.1부터 돼요. 그 전 실행기는 항상 Tailscale을 확인해요",
 }
-HOTKEYS = [("hk_open", "시작 단축키"), ("hk_restart", "재시작 단축키"), ("hk_a", "A 로그인 단축키"), ("hk_b", "B 로그인 단축키")]
+HOTKEYS = [("hk_open", "시작 단축키"), ("hk_restart", "재시작 단축키")]   # 자리별 로그인 단축키는 창에서 자리 수만큼
 
 
 def _ago(sec: float | None) -> str:
@@ -255,9 +306,12 @@ class AgentSettingsDialog(QDialog):
 
     def __init__(self, repo, pc, agent: Agent | None, parent=None, bulk: list | None = None,
                  all_pcs: list | None = None, linked: set | None = None, devices: list | None = None,
-                 names: dict | None = None):
+                 names: dict | None = None, accs: dict | None = None):
         super().__init__(parent)
         self.repo, self.pc, self.agent = repo, pc, agent
+        self.accs = accs or {}
+        # 자리별 설정은 그 컴퓨터(여러 대면 가장 많은) 자리 수만큼
+        self.n_slots = max(2, min(MAX_SLOT_SETTING, max(p.slot_count for p in (bulk or [pc]))))
         self.reload_id = None   # [목록 다시 읽기]로 보낸 명령 번호 (결과를 기다리는 중)
         names = names or latest_names([agent] if agent else [])
         self.linked = linked or set()
@@ -306,20 +360,23 @@ class AgentSettingsDialog(QDialog):
             cb.setToolTip(CHECK_TIPS.get(key, ""))
             self.checks[key] = cb
             form.addRow("", cb)
-        # 로그인 전에 먼저 재시작 (A/B 한 묶음 + 전체 선택)
+        # 로그인 전에 먼저 재시작 (자리마다 + 전체 선택)
         group = QGroupBox("로그인 전에 먼저 재시작")
-        gl = QHBoxLayout(group)
+        gl = QGridLayout(group)   # 한 줄에 4칸씩 (자리가 많으면 아래 줄로)
+        gl.setHorizontalSpacing(px(14))
         self.before_all = QCheckBox("전체")
         self.before_all.setTristate(False)
-        gl.addWidget(self.before_all)
-        gl.addSpacing(px(12))
-        for key, label in (("restart_before_a", "A 로그인"), ("restart_before_b", "B 로그인")):
-            cb = QCheckBox(label)
+        gl.addWidget(self.before_all, 0, 0)
+        self.before_keys = []
+        for n in range(1, self.n_slots + 1):
+            key = "restart_before_" + slot_key(n)
+            cb = QCheckBox(slot_name(n) + " 로그인")
             cb.setChecked(bool(cur.get(key, False)))
             cb.toggled.connect(self._sync_all)
             self.checks[key] = cb
-            gl.addWidget(cb)
-        gl.addStretch(1)
+            self.before_keys.append(key)
+            gl.addWidget(cb, n // 4, n % 4)
+        gl.setColumnStretch(4, 1)
         self.before_all.clicked.connect(self._set_all)
         self._sync_all()
         form.addRow("", group)
@@ -327,11 +384,15 @@ class AgentSettingsDialog(QDialog):
         self.hk_on.setChecked(bool(cur.get("hotkeys_on", False)))
         form.addRow("", self.hk_on)
         self.hk = {}
-        for key, label in HOTKEYS:
+        for key, label in HOTKEYS + [("hk_" + slot_key(n), f"{slot_name(n)} 로그인 단축키") for n in range(1, self.n_slots + 1)]:
             e = QLineEdit(cur.get(key, ""))
             e.setPlaceholderText("예: Ctrl+Alt+F1")
             self.hk[key] = e
             form.addRow(label, e)
+        old = [a for a in ([agent] if agent else []) if not ver_at_least(a.version, SLOT_SETTING_VERSION)]
+        if self.n_slots > 2 and (old or bulk):
+            form.addRow("", muted(f"3자리부터의 '로그인 전 재시작'과 단축키는 실행기 {SLOT_SETTING_VERSION}부터 적용돼요"
+                                  + (f" (이 실행기는 v{old[0].version})." if old else ".")))
         # 그 PC의 프로그램 위치 (실행기가 알려 준 값)
         if not bulk:
             ld = cur.get("ld_path", "")
@@ -374,6 +435,8 @@ class AgentSettingsDialog(QDialog):
         self.cmd_msg = muted("")
 
         lay = QVBoxLayout(self)
+        if not bulk:
+            lay.addWidget(self._slot_box())
         if bulk:
             names = ", ".join(f"{p.no}. {p.name}" for p in bulk[:12]) + (f" 외 {len(bulk) - 12}대" if len(bulk) > 12 else "")
             note = QLabel(f"<b>{len(bulk)}대</b>에 아래 값을 똑같이 저장해요: {names}<br>"
@@ -421,6 +484,41 @@ class AgentSettingsDialog(QDialog):
         row.addWidget(box)
         lay.addLayout(row)
 
+    def _slot_box(self) -> QGroupBox:
+        """자리별 로그인 계정: 작업장 n자리 계정 → 그 PC 실행기 (자동으로 바뀜). 들어갔는지도 보여 줌."""
+        box = QGroupBox("자리별 로그인 계정 (작업장 자리를 바꾸면 실행기도 자동으로 바뀌어요)")
+        self.slot_grid = QGridLayout(box)
+        self.slot_grid.setHorizontalSpacing(px(12))
+        self.slot_grid.setVerticalSpacing(px(6))
+        self.slot_grid.setColumnStretch(2, 1)
+        self.slot_labels = []
+        self._fill_slots(self.pc, self.agent)
+        return box
+
+    def _fill_slots(self, pc, agent) -> None:
+        g = self.slot_grid
+        while g.count():
+            w = g.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        colors = {"ok": "success", "wait": "accent_text", "off": "muted", "unknown": "muted", "update": "danger", "none": "muted"}
+        marks = {"ok": "✓", "wait": "…", "off": "○", "unknown": "·", "update": "✕", "none": "○"}
+        for i, aid in enumerate(pc.slots, start=1):
+            g.addWidget(QLabel(f"<b>{slot_name(i)}</b>"), i - 1, 0)
+            acc = self.accs.get(aid) if aid else None
+            if aid is None:
+                g.addWidget(muted("비어 있음"), i - 1, 1, 1, 2)
+                continue
+            if acc is None:
+                g.addWidget(muted("다른 담당자의 계정"), i - 1, 1, 1, 2)
+                continue
+            g.addWidget(QLabel(f"[{acc.provider}] {acc.login_id}"), i - 1, 1)
+            kind, text = slot_state(agent, i, acc)
+            lab = QLabel(f"{marks[kind]} {text}")
+            lab.setWordWrap(True)
+            lab.setStyleSheet(f"color:{T(colors[kind])};" + ("font-weight:bold;" if kind == "ok" else ""))
+            g.addWidget(lab, i - 1, 2)
+
     def _path_label(self, path: str, empty: str) -> QLabel:
         lab = QLabel(path or empty)
         lab.setToolTip(path)
@@ -444,6 +542,10 @@ class AgentSettingsDialog(QDialog):
         """창이 열려 있는 동안 PC 조종 화면이 새로 읽을 때마다: 바뀐 클라우드 이름과 [목록 다시 읽기] 결과."""
         update_cloud_combo(self.cloud, page.all_devices(), page.cloud_names)
         self._show_opens(page.agents.get(self.pc.id), page.cloud_names)
+        if hasattr(self, "slot_grid"):
+            pc = next((p for p in page.pcs if p.id == self.pc.id), self.pc)
+            self.accs = page.accs or self.accs
+            self._fill_slots(pc, page.agents.get(self.pc.id))
         if self.reload_id is not None:
             cmd = next((c for c in page.commands.get(self.pc.id, []) if c["id"] == self.reload_id), None)
             if cmd and cmd["status"] not in ("queued", "running"):
@@ -509,10 +611,10 @@ class AgentSettingsDialog(QDialog):
             self.cmd_msg.setText(f"확인 중: {e}")
 
     def _before(self) -> list:
-        return [self.checks["restart_before_a"], self.checks["restart_before_b"]]
+        return [self.checks[k] for k in self.before_keys]
 
     def _sync_all(self, *_):
-        """A/B가 둘 다 켜졌으면 '전체'도 켜짐, 하나라도 꺼지면 꺼짐."""
+        """자리가 모두 켜졌으면 '전체'도 켜짐, 하나라도 꺼지면 꺼짐."""
         self.before_all.blockSignals(True)
         self.before_all.setChecked(all(cb.isChecked() for cb in self._before()))
         self.before_all.blockSignals(False)
@@ -794,9 +896,13 @@ class AgentsTab(QWidget):
         launcher = block("실행기", send("restart_agent", "다시 켜기",
                                          tip="실행기를 껐다가 다시 켜요. 새 버전이 있으면 이때 업데이트돼요"), wb,
                              icon="agent", tone="agent", tip="각 PC의 LD CLOUD 실행기 프로그램 자체")
+        reboot_tip = ("체크한 컴퓨터(Windows)를 다시 시작해요. 15초 뒤 재부팅되고 열린 프로그램은 모두 닫혀요.\n"
+                      f"LD 작업 중인 실행기는 거절해요 · 실행기 {REBOOT_VERSION}부터 돼요")
+        pc_block = block("컴퓨터", button("재부팅", "danger", self._reboot, reboot_tip), icon="pc", tip=reboot_tip)
 
         bar3 = FlowLayout(spacing=px(8))      # 실행기 자체와 그 설정·연결은 한 줄에
         bar3.addWidget(launcher)
+        bar3.addWidget(pc_block)
         bar3.addWidget(block(
             "실행기 설정",
             button("컴퓨터별 클라우드 정하기", "primary", self._clouds,
@@ -1082,6 +1188,12 @@ class AgentsTab(QWidget):
         t = self.table
         sel = self.current_pc
         t.blockSignals(True)
+        n = max([2] + [p.slot_count for p in self.pcs])
+        cols = table_cols(n)
+        if t.columnCount() != len(cols) or t.horizontalHeaderItem(SLOT_COL + n - 1).text() != cols[SLOT_COL + n - 1]:
+            t.setColumnCount(len(cols))
+            t.setHorizontalHeaderLabels(cols)
+        self.n_slot_cols = n
         t.setRowCount(len(self.pcs))
         green, gray, red = QColor(T("success")), QColor(T("muted")), QColor(T("danger"))
         for r, pc in enumerate(self.pcs):
@@ -1132,9 +1244,8 @@ class AgentsTab(QWidget):
             t.setItem(r, 3, st)
             t.setItem(r, 4, team)
             t.setItem(r, 5, now)
-            for c, slot in ((6, 1), (7, 2)):
-                aid = pc.slots[slot - 1] if len(pc.slots) >= slot else None
-                t.setItem(r, c, _item(self.acc_names.get(aid, "") if aid else "-"))
+            for slot in range(1, n + 1):
+                t.setItem(r, SLOT_COL + slot - 1, self._slot_item(pc, slot, ag, green, gray, red))
             last = (self.commands.get(pc.id) or [None])[0]
             if last:
                 kind = _item(f"{kind_label(last['kind'], last.get('arg', ''))} · {COMMAND_STATUS.get(last['status'], '')}")
@@ -1145,9 +1256,9 @@ class AgentsTab(QWidget):
                 res.setToolTip(last.get("result", ""))
             else:
                 kind, res = _item(""), _item("")
-            t.setItem(r, 8, kind)
-            t.setItem(r, 9, res)
-            t.setCellWidget(r, 10, self._settings_btn(pc))
+            t.setItem(r, SLOT_COL + n, kind)
+            t.setItem(r, SLOT_COL + n + 1, res)
+            t.setCellWidget(r, SLOT_COL + n + 2, self._settings_btn(pc))
             if pc.id == sel:
                 t.selectRow(r)
         t.blockSignals(False)
@@ -1191,15 +1302,46 @@ class AgentsTab(QWidget):
         l.addWidget(button("설정", "", lambda _=False, p=pc: self._settings(p)))
         return w
 
+    def _slot_item(self, pc, slot: int, ag, green, gray, red) -> QTableWidgetItem:
+        """표의 자리 계정 칸: 계정 이름 + 실행기에 들어갔는지 (✓ 들어 있음, … 보내는 중, ✕ 업데이트 필요)."""
+        if slot > len(pc.slots):
+            return _item("")
+        aid = pc.slots[slot - 1]
+        if not aid:
+            it = _item("-")
+            it.setForeground(gray)
+            return it
+        acc = self.accs.get(aid)
+        name = self.acc_names.get(aid, "")
+        if acc is None:
+            return _item(name)
+        kind, text = slot_state(ag, slot, acc)
+        mark = {"ok": "✓ ", "wait": "… ", "update": "✕ "}.get(kind, "")
+        it = _item(mark + name)
+        it.setToolTip(f"{slot_name(slot)} 로그인 계정: {name}\n{text}")
+        if kind == "update":
+            it.setForeground(red)
+        elif kind == "ok":
+            it.setForeground(green)
+        elif kind in ("wait", "off"):
+            it.setForeground(gray)
+        return it
+
     def restyle(self) -> None:
         refresh_block_icons(self)
         self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 40))
         # 글자가 잘리지 않게 내용에 맞추되, 긴 글(지금 상태, 계정, 결과)은 너무 넓어지지 않게 (전체는 툴팁)
-        fit_columns(self.table, mins={0: 36, 3: 150}, caps={4: 200, 5: 260, 6: 230, 7: 230, 8: 200, 9: 320})
-        self.hist.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "hist_nav", None), 30))
+        n = getattr(self, "n_slot_cols", 2)
+        caps = {4: 220, 5: 320, SLOT_COL + n: 220, SLOT_COL + n + 1: 380}
+        caps.update({SLOT_COL + i: 260 for i in range(n)})
+        fit_columns(self.table, mins={0: 36, 3: 150}, caps=caps)
+        fit_rows(self.table, zoom_rows(getattr(self, "nav", None), 40))   # 두 줄 칸(실행기 상태)도 위아래가 안 잘리게
+        self.hist.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "hist_nav", None), 32))
         fit_columns(self.hist, mins={0: 120}, caps={5: 420})
+        fit_rows(self.hist, zoom_rows(getattr(self, "hist_nav", None), 32))
         self.pend.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "pend_nav", None), 40))
         fit_columns(self.pend, mins={4: 300, 6: 110, 7: 50}, caps={2: 280, 6: 180})
+        fit_rows(self.pend, zoom_rows(getattr(self, "pend_nav", None), 40))
         self._fit_pend_height()
 
     def _fit_pend_height(self) -> None:
@@ -1319,7 +1461,38 @@ class AgentsTab(QWidget):
         if len(targets) > 1 and QMessageBox.question(
                 self, "PC 조종", f"{len(targets)}대에 [{kind_label(kind, arg)}] 명령을 보낼까요?") != QMessageBox.Yes:
             return
-        missing = [f"{p.no}. {p.name}: 연결된 실행기가 없음" for p in no_agent]
+        self._send_to(targets, [f"{p.no}. {p.name}: 연결된 실행기가 없음" for p in no_agent], kind, arg)
+
+    def _reboot(self) -> None:
+        """[PC 재부팅]: 한 대라도 꼭 한 번 더 묻는다 (열린 프로그램이 다 닫히니까)."""
+        targets = [p for p in self.pcs if p.id in self.checked]
+        if not targets and self.current_pc:
+            targets = [p for p in self.pcs if p.id == self.current_pc]
+        if not targets:
+            QMessageBox.information(self, "PC 재부팅", "재부팅할 컴퓨터를 체크하거나 표에서 고르세요.")
+            return
+        missing = [f"{p.no}. {p.name}: 연결된 실행기가 없음" for p in targets if p.id not in self.agents]
+        old = [p for p in targets if p.id in self.agents and not ver_at_least(self.agents[p.id].version, REBOOT_VERSION)]
+        missing += [f"{p.no}. {p.name}: 실행기 v{self.agents[p.id].version} → {REBOOT_VERSION}부터 돼요 (실행기 다시 켜기로 업데이트)"
+                    for p in old]
+        targets = [p for p in targets if p.id in self.agents and p not in old]
+        if not targets:
+            QMessageBox.warning(self, "PC 재부팅", "재부팅할 수 있는 컴퓨터가 없어요.\n\n" + "\n".join(missing[:15]))
+            return
+        names = "\n".join(f"  {p.no}. {p.name}" for p in targets[:20]) + (f"\n  … 외 {len(targets) - 20}대" if len(targets) > 20 else "")
+        box = QMessageBox(QMessageBox.Warning, "PC 재부팅",
+                          f"이 컴퓨터 {len(targets)}대를 재부팅할까요?\n\n{names}\n\n"
+                          "15초 뒤 Windows가 다시 시작되고, LD CLOUD·게임·AMP 등 열린 프로그램이 모두 닫혀요.\n"
+                          "LD 작업 중인 실행기는 재부팅하지 않아요."
+                          + ("\n\n못 보내는 컴퓨터:\n" + "\n".join(missing[:10]) if missing else ""), parent=self)
+        yes = box.addButton(f"{len(targets)}대 재부팅", QMessageBox.DestructiveRole)
+        box.addButton("취소", QMessageBox.RejectRole)
+        box.setDefaultButton(box.buttons()[-1])
+        box.exec()
+        if box.clickedButton() is yes:
+            self._send_to(targets, missing, "pc_reboot", "")
+
+    def _send_to(self, targets: list, missing: list[str], kind: str, arg: str) -> None:
         label = kind_label(kind, arg)
 
         def send():   # 뒤 작업 줄에서 (여러 대에 보내도 화면이 멈추지 않게)
@@ -1440,7 +1613,7 @@ class AgentsTab(QWidget):
 
     def _settings(self, pc) -> None:
         dlg = AgentSettingsDialog(self.repo, pc, self.agents.get(pc.id), self, all_pcs=self.pcs, linked=set(self.agents),
-                                  devices=self.all_devices(), names=self.cloud_names)
+                                  devices=self.all_devices(), names=self.cloud_names, accs=self.accs)
         if self._exec_live(dlg):
             reload_async(self)
 

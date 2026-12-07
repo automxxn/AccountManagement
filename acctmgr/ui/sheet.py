@@ -172,7 +172,7 @@ class SheetNav(QObject):
         self._style()   # 저장해 둔 표 크기를 바로 적용 (줄 높이·열 너비는 표를 그릴 때 맞춤)
 
     def font_px(self) -> int:
-        return px(13 * self.zoom)
+        return px(14 * self.zoom)
 
     def bold_font(self) -> QFont:
         f = QFont(self.table.font())
@@ -191,7 +191,7 @@ class SheetNav(QObject):
 
     def apply(self) -> None:
         self._style()
-        self.table.verticalHeader().setDefaultSectionSize(px(36 * self.zoom))
+        self.table.verticalHeader().setDefaultSectionSize(px(38 * self.zoom))
         self.on_change()
 
     def set(self, z: float) -> None:
@@ -259,7 +259,7 @@ def cap_widths(table: QTableWidget, offset: int, zoom: float) -> None:
     """내용에 맞춰 너비를 정하되 긴 열(캐릭터, 비고)은 너무 넓어지지 않게."""
     table.resizeColumnsToContents()
     for c in ACC_WIDE:
-        table.setColumnWidth(offset + c, min(table.columnWidth(offset + c) + 8, px(220 * zoom)))
+        table.setColumnWidth(offset + c, min(table.columnWidth(offset + c) + 8, px(250 * zoom)))
 
 
 # ---------------------------------------------------------------- 칸 바로 고치기 (계정 화면과 작업장 공용)
