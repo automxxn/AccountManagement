@@ -8,7 +8,7 @@ import json
 from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QWidget,
 )
@@ -31,8 +31,13 @@ from .sheet import (
 PC_FILTERS = ["모든 컴퓨터", "빈 자리가 있는 컴퓨터", "정지 계정이 있는 컴퓨터", "정지된 게임 용도 자리가 있는 컴퓨터"]
 BAN_USE_MODE = 3   # 위 목록에서 '정지된 게임 용도' 순서
 MIN_SLOTS = 2  # 컴퓨터마다 기본 자리 수 (이 밑으로는 줄일 수 없음)
-PC_COLUMNS = ["번호", "컴퓨터", "LD클라우드", "AnyDesk", "AnyDesk 암호", "자리"]
-PC_INFO_COLS = range(0, 5)  # 컴퓨터 정보 칸 (자리 줄끼리 세로로 합침)
+PC_COLUMNS = ["번호", "컴퓨터", "LD클라우드", "AnyDesk", "AnyDesk 암호", "MAC", "공인 IP", "자리"]
+PC_INFO_COLS = range(0, 7)  # 컴퓨터 정보 칸 (자리 줄끼리 세로로 합침)
+NET_COLS = (5, 6)           # MAC, 공인 IP: 실행기가 알려 준 값 (보기·복사만)
+# 작업장 보기: 전체 / PC 정보 / 계정 정보. 계정 열은 게임 목록에 따라 바뀌므로 이름으로 정한다
+VIEWS = ["전체 보기", "PC 정보", "계정 정보"]
+PC_VIEW_ACC = {"상태", "용도"}             # PC 정보 보기에서도 보이는 계정 열
+ACC_VIEW_PC = {"번호", "컴퓨터", "자리"}    # 계정 정보 보기에서도 보이는 컴퓨터 열
 # 더블클릭으로 바로 수정, Ctrl+C/V. LD클라우드(2)는 연결된 실행기가 실제로 여는 클라우드라 보기만 한다 (PC 조종에서 정함)
 EDIT_COLS = {1: "name", 3: "anydesk_id", 4: "anydesk_pw"}
 REAL_ROLE = Qt.UserRole + 2         # 가려진 칸(암호)의 실제 값
@@ -199,6 +204,27 @@ class WorkplaceTab(QWidget):
         self.filter.currentIndexChanged.connect(self._render_cards)
         bar.addWidget(self.search, 1)
         bar.addWidget(self.filter)
+        vrow = QHBoxLayout()      # 보기 전환: 전체 / PC 정보 / 계정 정보 (검색줄 위 한 줄)
+        vrow.setSpacing(6)
+        vrow.addWidget(muted("보기"))
+        left.addLayout(vrow)
+        self.view_group = QButtonGroup(self)
+        self.view_group.setExclusive(True)
+        try:
+            view = int(settings().value("work_view", 0) or 0)
+        except (TypeError, ValueError):
+            view = 0
+        tips = ["컴퓨터 정보와 계정 정보 열을 모두 보기",
+                "번호·컴퓨터·LD클라우드·AnyDesk·암호·MAC·공인 IP·자리 + 상태·용도",
+                "번호·컴퓨터·자리 + 계정 정보 열 전부 (명의자, 아이디, 캐릭터, 정지 …)"]
+        for i, name in enumerate(VIEWS):
+            vb = button(name, "chip", None, tips[i])
+            vb.setCheckable(True)
+            vb.setChecked(i == (view if 0 <= view < len(VIEWS) else 0))
+            self.view_group.addButton(vb, i)
+            vrow.addWidget(vb)
+        vrow.addStretch(1)
+        self.view_group.idClicked.connect(self._set_view)
         self.pw_btn = button("비번 보기")
         self.pw_btn.setCheckable(True)
         self.pw_btn.toggled.connect(lambda on: (self.pw_btn.setText("비번 가리기" if on else "비번 보기"),
@@ -435,7 +461,8 @@ class WorkplaceTab(QWidget):
         for pc in self.pcs:
             accs = [self.accs[a] for a in pc.slots if a and a in self.accs]
             if q:
-                hay = f"{pc.no} {pc.name} {pc.ld_cloud} {pc.anydesk_id}".lower() + " ".join(a.search_text() for a in accs)
+                mac, ip, _ = self._net(pc)
+                hay = f"{pc.no} {pc.name} {pc.ld_cloud} {pc.anydesk_id} {mac} {ip}".lower() + " ".join(a.search_text() for a in accs)
                 if q not in hay:
                     continue
             if mode == 1 and None not in pc.slots:
@@ -458,6 +485,7 @@ class WorkplaceTab(QWidget):
             t.setColumnCount(len(all_headers()))
         t.setHorizontalHeaderLabels(all_headers())
         self._apply_col_order()
+        self._apply_view()
         t.setRowCount(sum(len(pc.slots) for pc in pcs) + len(pcs))
         bold = self.nav.bold_font()
         no_font = QFont(bold)
@@ -488,9 +516,13 @@ class WorkplaceTab(QWidget):
                 end = {GROUP_END_ROLE: False}
                 if i == 1:
                     pw = pc.anydesk_pw if show_pw else ("●" * 6 if pc.anydesk_pw else "")
-                    for c, v in enumerate([str(pc.no), pc.name, pc.ld_cloud, pc.anydesk_id, pw]):
+                    mac, ip, when = self._net(pc)
+                    for c, v in enumerate([str(pc.no), pc.name, pc.ld_cloud, pc.anydesk_id, pw, mac, ip]):
                         it = QTableWidgetItem(v)
                         it.setTextAlignment(Qt.AlignCenter)
+                        if c in NET_COLS:
+                            it.setToolTip(f"실행기가 알려 준 값이에요 ({when}) · Ctrl+C 복사" if when
+                                          else "연결된 실행기가 없어서 모르는 값이에요" if not v else "고정된 MAC · Ctrl+C 복사")
                         if c in EDIT_COLS:
                             it.setData(REAL_ROLE, getattr(pc, EDIT_COLS[c]))
                             it.setToolTip("더블클릭해서 바로 수정 · Ctrl+C 복사 · Ctrl+V 붙여넣기" if can_edit
@@ -544,6 +576,23 @@ class WorkplaceTab(QWidget):
         else:
             self.count_label.setText("조건에 맞는 컴퓨터가 없어요." if self.pcs else
                                      "아직 컴퓨터가 없어요. 엑셀을 가져오거나 컴퓨터를 추가하세요.")
+
+    # ---- 보기 (전체 / PC 정보 / 계정 정보) ----
+    def view(self) -> int:
+        return max(0, self.view_group.checkedId())
+
+    def _set_view(self, i: int) -> None:
+        settings().setValue("work_view", i)
+        self._render_cards()
+
+    def _apply_view(self) -> None:
+        """보기에 맞춰 열을 숨긴다. 번호·자리·상태는 어느 보기에서나 보인다 (합친 칸이 거기서 시작)."""
+        mode, t = self.view(), self.table
+        for c, name in enumerate(all_headers()):
+            hide = (mode == 1 and c >= OFF and name not in PC_VIEW_ACC) or \
+                   (mode == 2 and c < OFF and name not in ACC_VIEW_PC)
+            if t.isColumnHidden(c) != hide:
+                t.setColumnHidden(c, hide)
 
     # ---- 열 순서 (작업장 표) ----
     # 번호(0)·자리(OFF-1)·상태(OFF)는 제자리에 둔다: 합친 칸(빈 줄, '비어 있음')이 그 열에서 시작하기 때문

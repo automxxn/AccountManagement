@@ -31,6 +31,7 @@ from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard
 from .sheet import SheetNav
+from .wallpaper import WallpaperDialog, wallpaper_arg
 
 COLS = ["", "번호", "컴퓨터", "실행기", "실행기 팀 (코드)", "지금 상태", "A (1자리)", "B (2자리)", "마지막 명령", "결과", ""]
 SLOT_COL = 6               # 자리 계정 열이 시작하는 곳 (1자리부터 그 컴퓨터들의 가장 많은 자리 수만큼)
@@ -38,6 +39,7 @@ MAX_SLOT_SETTING = 10      # 실행기가 자리별 설정(로그인 전 재시�
 SLOT3_VERSION = "26.12.7.1"        # 3자리부터 계정을 받는 실행기
 SLOT_SETTING_VERSION = "26.12.8.2"  # 3자리부터 재시작·단축키, '실행기에 들어 있음' 확인
 REBOOT_VERSION = "26.12.8.2"        # PC 재부팅 명령을 아는 실행기
+WALLPAPER_VERSION = "26.12.8.3"     # 바탕화면 만들기를 아는 실행기
 
 
 def table_cols(n: int) -> list[str]:
@@ -285,6 +287,8 @@ def kind_label(kind: str, arg: str = "") -> str:
     """'AMP 실행' + 게임 → 'AMP 실행 (메랜)', 자리 로그인 + '3' → '3자리 로그인'"""
     if kind == "login_slot" and arg:
         return f"{arg}자리 로그인"
+    if kind == "set_wallpaper" and arg:   # arg = '번호|IP'
+        return f"바탕화면 만들기 (PC {arg.split('|')[0]})"
     name = AGENT_KINDS.get(kind, kind)
     return f"{name} ({arg})" if arg else name
 
@@ -898,7 +902,11 @@ class AgentsTab(QWidget):
                              icon="agent", tone="agent", tip="각 PC의 LD CLOUD 실행기 프로그램 자체")
         reboot_tip = ("체크한 컴퓨터(Windows)를 다시 시작해요. 15초 뒤 재부팅되고 열린 프로그램은 모두 닫혀요.\n"
                       f"LD 작업 중인 실행기는 거절해요 · 실행기 {REBOOT_VERSION}부터 돼요")
-        pc_block = block("컴퓨터", button("재부팅", "danger", self._reboot, reboot_tip), icon="pc", tip=reboot_tip)
+        wall_tip = ("체크한 컴퓨터의 바탕화면을 검은 바탕 + PC 번호·IP(위·가운데·아래)로 바꿔요. 보내기 전에 미리보기\n"
+                    f"실행기 {WALLPAPER_VERSION}부터 돼요")
+        pc_block = block("컴퓨터", button("바탕화면 만들기", "", self._wallpaper, wall_tip),
+                         button("재부팅", "danger", self._reboot, reboot_tip), icon="pc",
+                         tip="Windows 컴퓨터 자체 (바탕화면, 재부팅)")
 
         bar3 = FlowLayout(spacing=px(8))      # 실행기 자체와 그 설정·연결은 한 줄에
         bar3.addWidget(launcher)
@@ -1492,8 +1500,29 @@ class AgentsTab(QWidget):
         if box.clickedButton() is yes:
             self._send_to(targets, missing, "pc_reboot", "")
 
-    def _send_to(self, targets: list, missing: list[str], kind: str, arg: str) -> None:
-        label = kind_label(kind, arg)
+    def _wallpaper(self) -> None:
+        """[바탕화면 만들기]: 미리보기 창 → 컴퓨터마다 '번호|IP'를 실어 보냄."""
+        targets = [p for p in self.pcs if p.id in self.checked]
+        if not targets and self.current_pc:
+            targets = [p for p in self.pcs if p.id == self.current_pc]
+        if not targets:
+            QMessageBox.information(self, "바탕화면 만들기", "바탕화면을 바꿀 컴퓨터를 체크하거나 표에서 고르세요.")
+            return
+        missing = [f"{p.no}. {p.name}: 연결된 실행기가 없음" for p in targets if p.id not in self.agents]
+        old = [p for p in targets if p.id in self.agents and not ver_at_least(self.agents[p.id].version, WALLPAPER_VERSION)]
+        missing += [f"{p.no}. {p.name}: 실행기 v{self.agents[p.id].version} → {WALLPAPER_VERSION}부터 돼요 (실행기 다시 켜기로 업데이트)"
+                    for p in old]
+        targets = [p for p in targets if p.id in self.agents and p not in old]
+        if not targets:
+            QMessageBox.warning(self, "바탕화면 만들기", "바꿀 수 있는 컴퓨터가 없어요.\n\n" + "\n".join(missing[:15]))
+            return
+        dlg = WallpaperDialog([(p, self.agents[p.id].public_ip) for p in targets], missing, self)
+        if dlg.exec():
+            self._send_to(targets, missing, "set_wallpaper", lambda p: wallpaper_arg(p, self.agents[p.id].public_ip))
+
+    def _send_to(self, targets: list, missing: list[str], kind: str, arg) -> None:
+        """arg: 모든 컴퓨터에 같은 값(문자열) 또는 컴퓨터마다 다른 값(pc → 문자열 함수)."""
+        label = kind_label(kind, "" if callable(arg) else arg)
 
         def send():   # 뒤 작업 줄에서 (여러 대에 보내도 화면이 멈추지 않게)
             errors = []
@@ -1503,7 +1532,7 @@ class AgentsTab(QWidget):
                 pass
             for p in targets:
                 try:
-                    self.repo.send_command(p.id, kind, arg)
+                    self.repo.send_command(p.id, kind, arg(p) if callable(arg) else arg)
                 except RepoError as e:
                     errors.append(f"{p.no}. {p.name}: {e}")
             return errors
