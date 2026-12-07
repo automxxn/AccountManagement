@@ -16,17 +16,18 @@ from .. import logsetup
 from ..db import RepoError
 from ..models import GAMES, PC, PROVIDERS, Account, Location, place_violation
 from .common import (
-    NO_USE, FlowLayout, GridDelegate, StatCard, T, badge, button, copy_text, game_colors, label, muted, page_header, px, run_safely,
-    style_table, use_chips, vline,
+    NO_USE, WARN, FlowLayout, GridDelegate, StatCard, T, badge, button, confirm_banned_game, copy_text, game_colors, label, muted,
+    page_header, px, run_safely, style_table, use_chips, vline,
 )
 from .bg import bg
 from .dialogs import AccountDialog, CharacterDialog, PcDialog
 from .sheet import (
-    ACC_CHAR, ACCOUNT_COLUMNS, GROUP_END_ROLE, ID_ROLE, USE_COL, CharClicks, SheetNav, cap_widths, fill_account_cells,
-    inline_apply, inline_target, inline_value, is_editing, usage_menu,
+    ACC_CHAR, ACC_FLAG, ACCOUNT_COLUMNS, GROUP_END_ROLE, ID_ROLE, USE_COL, CharClicks, SheetNav, cap_widths, fill_account_cells,
+    flag_apply, flag_menu, inline_apply, inline_target, inline_value, is_editing, usage_menu,
 )
 
-PC_FILTERS = ["모든 컴퓨터", "빈 자리가 있는 컴퓨터", "정지 계정이 있는 컴퓨터"]
+PC_FILTERS = ["모든 컴퓨터", "빈 자리가 있는 컴퓨터", "정지 계정이 있는 컴퓨터", "정지된 게임 용도 자리가 있는 컴퓨터"]
+BAN_USE_MODE = 3   # 위 목록에서 '정지된 게임 용도' 순서
 MIN_SLOTS = 2  # 컴퓨터마다 기본 자리 수 (이 밑으로는 줄일 수 없음)
 PC_COLUMNS = ["번호", "컴퓨터", "LD클라우드", "AnyDesk", "AnyDesk 암호", "자리"]
 PC_INFO_COLS = range(0, 5)  # 컴퓨터 정보 칸 (자리 줄끼리 세로로 합침)
@@ -160,6 +161,7 @@ class WorkplaceTab(QWidget):
         self.selected: tuple[int, int] | None = None
         self.selected_cell: tuple[int, int] | None = None  # (컴퓨터 id, 열): 컴퓨터 정보 칸 하나를 고른 경우
         self.worker_names: dict[str | None, str] = {}  # 클라우드 관리자에게만 담당자 표시
+        self.agents: dict[int, object] = {}   # 컴퓨터 id → 연결된 실행기 (MAC·공인 IP 표시용)
         self._edit_seq = 0     # 내가 바꿀 때마다 +1 (뒤에서 읽어 온 예전 결과를 버리려고)
         self._busy_ops = 0     # 서버에 보내 놓고 답을 기다리는 내 변경 수
 
@@ -230,11 +232,20 @@ class WorkplaceTab(QWidget):
         self.table.cellDoubleClicked.connect(self._cell_double_clicked)
         self.table.setMouseTracking(True)
         self.table.cellEntered.connect(lambda r, c: None if self.nav.drag else self.table.viewport().setCursor(
-            Qt.PointingHandCursor if c - OFF == USE_COL and self._char_row(r) else Qt.ArrowCursor))
+            Qt.PointingHandCursor if (c - OFF == USE_COL or c - OFF in ACC_FLAG) and self._char_row(r) else Qt.ArrowCursor))
         self._row_map: list[tuple[int, int] | None] = []  # 줄 → (컴퓨터 id, 자리), 간격 줄은 None
         self.nav = SheetNav(self.table, "work_table_zoom", self._render_cards,
                             extra_css=" QTableWidget { border: none; background: transparent; }")
         self.clicks = CharClicks(self.table, self._char_key, self._pick_char, self._edit_char, self._open_char)
+        # 정지된 게임을 용도로 쓰고 있는 자리 알림 (누르면 그 컴퓨터만 보기 + 첫 자리 고르기)
+        self.ban_banner = QLabel()
+        self.ban_banner.setObjectName("hintBox")
+        self.ban_banner.setTextFormat(Qt.RichText)
+        self.ban_banner.setWordWrap(True)
+        self.ban_banner.setCursor(Qt.PointingHandCursor)
+        self.ban_banner.setVisible(False)
+        self.ban_banner.mousePressEvent = lambda e: self._show_ban_uses()
+        left.addWidget(self.ban_banner)
         left.addWidget(self.table, 1)
         foot = QHBoxLayout()
         self.count_label = muted()
@@ -281,10 +292,20 @@ class WorkplaceTab(QWidget):
         seq = self._edit_seq
         names = ({w.id: w.display_name for w in self.repo.list_workers()}
                  if self.repo.is_cloud and self.repo.me.is_admin else None)
-        return seq, self.repo.list_pcs(), self.repo.list_accounts(), names
+        return seq, self.repo.list_pcs(), self.repo.list_accounts(), names, self._fetch_agents()
+
+    def _fetch_agents(self) -> dict | None:
+        """연결된 실행기 (번호 설명의 MAC·공인 IP). 못 읽어도 작업장은 그대로 보이게 None."""
+        fn = getattr(self.repo, "list_agents", None)
+        if fn is None:
+            return None
+        try:
+            return {a.pc_id: a for a in fn() if a.pc_id}
+        except Exception:
+            return None
 
     def show_data(self, data) -> None:
-        seq, pcs, accs, names = data
+        seq, pcs, accs, names, agents = data
         if seq != self._edit_seq or self._busy_ops:
             return   # 읽는 사이에 내가 또 바꿈 → 이 결과는 예전 것 (화면엔 이미 새 내용이 있음)
         if is_editing(self.table):
@@ -295,6 +316,8 @@ class WorkplaceTab(QWidget):
         self.accs = {a.id: a for a in accs}
         if names is not None:
             self.worker_names = names
+        if agents is not None:
+            self.agents = agents
         self._redraw()
 
     def _show_held(self) -> None:
@@ -314,6 +337,12 @@ class WorkplaceTab(QWidget):
         self.stat_empty.set(sum(1 for p in self.pcs for x in p.slots if x is None))
         self.stat_avail.set(sum(1 for a in self.accs.values() if a.assignable))
         self.stat_ban.set(sum(1 for a in self.accs.values() if a.both_banned))
+        bad = self._ban_use_slots()
+        self.ban_banner.setVisible(bool(bad))
+        if bad:
+            self.ban_banner.setText(
+                f"<span style='color:{T('danger')}'><b>{WARN} 정지된 게임을 용도로 쓰는 자리가 {len(bad)}개 있어요.</b></span> "
+                "그 자리의 게임 종류(용도)를 다른 게임으로 바꿔 주세요. 눌러서 그 자리 보기")
         self._render_cards()
         self._render_panel()
 
@@ -405,6 +434,8 @@ class WorkplaceTab(QWidget):
                 continue
             if mode == 2 and not any(a.ban_labels() for a in accs):
                 continue
+            if mode == BAN_USE_MODE and not any(self._slot_banned(pc, i) for i in range(1, len(pc.slots) + 1)):
+                continue
             out.append(pc)
         return out
 
@@ -458,6 +489,7 @@ class WorkplaceTab(QWidget):
                         if c == 0:
                             it.setFont(no_font)  # 번호는 크게 (칸 너비는 그대로)
                             it.setForeground(QColor(T("accent_text")))
+                            it.setToolTip(self._net_tip(pc))
                         t.setItem(r, c, it)
                 slot_it = QTableWidgetItem(str(i))
                 slot_it.setTextAlignment(Qt.AlignCenter)
@@ -517,6 +549,10 @@ class WorkplaceTab(QWidget):
         if c - OFF == USE_COL and aid in self.accs:
             self._use_menu(pc_id, slot).popup(self.table.viewport().mapToGlobal(
                 self.table.visualRect(self.table.model().index(r, c)).bottomLeft()))
+        elif c - OFF in ACC_FLAG and aid in self.accs and self.repo.me.can("can_edit_account"):
+            fld = ACC_FLAG[c - OFF]
+            flag_menu(self, self.accs[aid], fld, lambda v: self._save_flag(aid, fld, v)).popup(
+                self.table.viewport().mapToGlobal(self.table.visualRect(self.table.model().index(r, c)).bottomLeft()))
 
     # ---- 캐릭터 칸: 한 번 = 고르기, 두 번 = 바로 고치기, 세 번 = 캐릭터 창
     def _char_row(self, r: int):
@@ -559,6 +595,18 @@ class WorkplaceTab(QWidget):
         self._redraw()
         self._server("캐릭터 수정", self.repo.save_account, send)
 
+    def _save_flag(self, aid: int, field: str, value: bool) -> None:
+        """OTP / 지정PC 바꾸기: 화면은 바로, 서버 저장은 뒤에서."""
+        old = self.accs.get(aid)
+        q = flag_apply(old, field, value) if old else None
+        if q is None:
+            return
+        send = copy.deepcopy(q)
+        q.version = old.version + 1
+        self.accs[aid] = q
+        self._redraw()
+        self._server("계정 수정", self.repo.save_account, send)
+
     # ---- 용도(게임)
     def _use_menu(self, pc_id: int, slot: int):
         acc = self.accs[self._pc(pc_id).slots[slot - 1]]
@@ -569,10 +617,36 @@ class WorkplaceTab(QWidget):
         pc = self._pc(pc_id)
         if pc is None or slot > len(pc.slots) or pc.slots[slot - 1] != aid or pc.uses[slot - 1] == game:
             return
+        if not confirm_banned_game(self, self.accs.get(aid), game):
+            return
         old, pc.uses[slot - 1] = pc.uses[slot - 1], game
         self._sync_locations(aid)
         self._redraw()
         self._server("용도 바꾸기", self.repo.set_slot_game, pc_id, slot, aid, old, game)
+
+    def _slot_banned(self, pc: PC, slot: int) -> bool:
+        """그 자리의 용도(게임)가 그 계정에서 정지 중인가 → 용도를 바꿔야 함."""
+        aid = pc.slots[slot - 1] if slot <= len(pc.slots) else None
+        g = pc.uses[slot - 1] if slot <= len(pc.uses) else ""
+        a = self.accs.get(aid) if aid else None
+        return bool(a and g and a.ban(g).active())
+
+    def _ban_use_slots(self) -> list[tuple[int, int]]:
+        return [(pc.id, i) for pc in sorted(self.pcs, key=lambda p: p.no)
+                for i in range(1, len(pc.slots) + 1) if self._slot_banned(pc, i)]
+
+    def _show_ban_uses(self) -> None:
+        """배너를 누르면: 정지된 게임 용도 자리가 있는 컴퓨터만 보고, 첫 자리를 고른다."""
+        bad = self._ban_use_slots()
+        if not bad:
+            return
+        self.search.clear()
+        self.filter.setCurrentIndex(BAN_USE_MODE)
+        pc_id, slot = bad[0]
+        row = self._row_of(pc_id, slot)
+        if row >= 0:
+            self.select_slot(pc_id, slot)
+            self.table.scrollTo(self.table.model().index(row, 0))
 
     def _row_of(self, pc_id: int, slot: int) -> int:
         return next((i for i, x in enumerate(self._row_map) if x == (pc_id, slot)), -1)
@@ -683,6 +757,7 @@ class WorkplaceTab(QWidget):
             self.panel_title.setText(f"{pc.no}번 컴퓨터")
             self.panel_sub.setText(pc.name)
             self._pc_tools(pc)
+            self._net_fields(pc)
             t = QLabel("· 칸을 더블클릭하면 바로 수정돼요.\n· Ctrl+C로 복사, Ctrl+V로 붙여넣기 할 수 있어요.\n"
                        "· 자리 줄을 누르면 그 자리의 계정 정보가 나와요.")
             t.setObjectName("help")
@@ -796,6 +871,42 @@ class WorkplaceTab(QWidget):
         line.setStyleSheet(f"background:{T('line')};")
         self.panel_lay.addWidget(line)
 
+    def _net(self, pc: PC) -> tuple[str, str, str]:
+        """(MAC, 공인 IP, 언제 기준) — 연결된 실행기가 알려 준 값. 실행기가 없으면 고정된 MAC만."""
+        ag = self.agents.get(pc.id)
+        if ag is None:
+            return pc.mac, "", ""
+        sec = ag.seconds_ago
+        if ag.online:
+            when = "실행기 켜짐"
+        elif sec is None:
+            when = "실행기 꺼짐"
+        else:
+            m = int(sec // 60)
+            when = "실행기 꺼짐 · " + (f"{m // 1440}일 전" if m >= 1440 else f"{m // 60}시간 전" if m >= 60 else f"{max(m, 1)}분 전")
+        return ag.mac or pc.mac, ag.public_ip, when
+
+    def _net_tip(self, pc: PC) -> str:
+        mac, ip, when = self._net(pc)
+        return (f"{pc.no}번 컴퓨터  {pc.name}".rstrip()
+                + f"\nMAC: {mac or '(모름)'}\n공인 IP: {ip or '(모름)'}"
+                + (f"\n({when} 기준)" if when else "\n(연결된 실행기가 없어요)")
+                + "\n\n눌러서 컴퓨터 정보 보기")
+
+    def _net_fields(self, pc: PC) -> None:
+        """컴퓨터 칸을 골랐을 때 패널: 실행기가 알려 준 MAC·공인 IP (복사 단추)."""
+        mac, ip, when = self._net(pc)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self._field(grid, 0, "MAC", mac, mac or None)
+        self._field(grid, 1, "공인 IP", ip, ip or None)
+        grid.setColumnStretch(1, 1)
+        self.panel_lay.addLayout(grid)
+        note = muted(f"실행기가 알려 준 값이에요 ({when})." if when else "연결된 실행기가 없어서 공인 IP는 몰라요.")
+        note.setWordWrap(True)
+        self.panel_lay.addWidget(note)
+
     def _field(self, grid: QGridLayout, row: int, name: str, value: str, copy: str | None = None) -> None:
         k = muted(name)
         k.setFixedWidth(px(72))
@@ -816,7 +927,17 @@ class WorkplaceTab(QWidget):
         L.addLayout(top)
         L.addWidget(muted("이 자리의 용도"))
         taken = {x.game: f"{x.slot}자리에서 쓰고 있어요" for x in a.locations if (x.pc_id, x.slot) != (pc.id, slot)}
-        L.addWidget(use_chips(pc.uses[slot - 1], lambda g: self._set_use(pc.id, slot, a.id, g), taken))
+        banned = {g: a.ban_note(g) for g in GAMES if a.ban(g).active()}
+        L.addWidget(use_chips(pc.uses[slot - 1], lambda g: self._set_use(pc.id, slot, a.id, g), taken, banned))
+        cur = pc.uses[slot - 1]
+        if cur in banned:
+            warn = QLabel(f"<b>{WARN} 이 계정은 {html.escape(banned[cur])}이에요.</b><br>"
+                          "이 자리의 게임 종류(용도)를 위에서 다른 게임으로 바꿔 주세요.")
+            warn.setTextFormat(Qt.RichText)
+            warn.setWordWrap(True)
+            warn.setStyleSheet(f"color:{T('danger')}; background:{T('danger_soft')}; border:1px solid {T('danger_line')};"
+                               f" border-radius:{px(8)}px; padding:{px(8)}px {px(10)}px;")
+            L.addWidget(warn)
         # 계정 정보는 길어지면 이 안에서만 스크롤 (창이 작아도 용도와 아래 버튼은 항상 보이게)
         info = QWidget()
         info.setObjectName("panelInfo")
@@ -840,6 +961,7 @@ class WorkplaceTab(QWidget):
         grid.setVerticalSpacing(8)
         rows = [("아이디", a.login_id, a.login_id), ("비밀번호", "●" * 8 if a.password else "", a.password),
                 ("연락처", a.contact, None), ("메월코드", a.tag, None),
+                ("보안", " · ".join(x for x, on in (("OTP 있음", a.has_otp), ("지정PC", a.fixed_pc)) if on) or "없음", None),
                 ] + [(g, a.char_summary(g), None) for g in GAMES]
         if a.note:
             rows.append(("비고", a.note, None))
@@ -1042,6 +1164,8 @@ class WorkplaceTab(QWidget):
         if not game:
             QMessageBox.information(self, "용도 고르기", "이 자리에서 쓸 용도(게임)를 먼저 고르세요.")
             return
+        if not confirm_banned_game(self, self.accs.get(aid), game):
+            return
         pc_id, slot = self.selected
         self._put_local(pc_id, slot, aid, game)
         self._redraw()
@@ -1109,8 +1233,13 @@ class WorkplaceTab(QWidget):
         if not ok:
             return
         target = empties[labels.index(choice)]
-        game, ok = QInputDialog.getItem(self, "다른 자리로 복사", f"{target}자리에서 쓸 용도(게임)", games, 0, False)
+        glabels = [g + (f"   {WARN} {a.ban_note(g)}" if a.ban(g).active() else "") for g in games]
+        first = next((k for k, g in enumerate(games) if not a.ban(g).active()), 0)   # 정지 아닌 게임을 먼저 골라 둠
+        pick, ok = QInputDialog.getItem(self, "다른 자리로 복사", f"{target}자리에서 쓸 용도(게임)", glabels, first, False)
         if not ok:
+            return
+        game = games[glabels.index(pick)]
+        if not confirm_banned_game(self, a, game):
             return
         why = place_violation(a, game, pc_id, list(self.accs.values()))
         if why:

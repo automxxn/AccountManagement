@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import GAMES, Account, Character, Location
-from .common import NO_USE, T, USES_ROLE, game_icon, px, status_color
+from .common import BAN_USES_ROLE, NO_USE, T, USES_ROLE, WARN, game_icon, px, status_color
 from .connect import settings
 
 # 계정 정보 열은 게임 목록(GAMES)에 따라 달라진다. 다른 화면이 같은 객체를 보고 있으므로 내용만 바꾼다.
@@ -25,13 +25,21 @@ USE_COL = 1                     # 용도(게임) 열
 ACC_CHAR: dict[int, str] = {}   # 열 번호 → 게임 (닉/레벨직업 칸)
 ACC_BAN: dict[int, str] = {}    # 열 번호 → 게임 (정지 칸)
 ACC_WIDE: list[int] = []        # 너무 넓어지지 않게 자를 열
+# 예/아니오 표시 열 (열 이름 → 계정 필드, 켜졌을 때 보일 설명). 칸을 누르면 있음/없음 메뉴
+FLAG_FIELDS = {"OTP": ("has_otp", "OTP를 갖고 있는 계정"), "지정PC": ("fixed_pc", "지정PC로 갖고 있는 계정")}
+ACC_FLAG: dict[int, str] = {}   # 열 번호 → 필드
+FLAG_MARK = "✔"
 
 
 def rebuild_columns() -> None:
-    """게임 목록이 바뀌면 다시 계산: 상태, 용도, 명의자 … 메월코드 | 게임별 닉, 레벨/직업 | 게임별 정지 | 위치 | 비고"""
-    cols = ["상태", "용도", "명의자", "연락처", "유형", "아이디", "비밀번호", "메월코드"]
+    """게임 목록이 바뀌면 다시 계산: 상태, 용도, 명의자 … 비밀번호, OTP, 지정PC, 메월코드 | 게임별 닉, 레벨/직업 |
+    게임별 정지 | 위치 | 비고"""
+    cols = ["상태", "용도", "명의자", "연락처", "유형", "아이디", "비밀번호", "OTP", "지정PC", "메월코드"]
     ACC_CHAR.clear()
     ACC_BAN.clear()
+    ACC_FLAG.clear()
+    for name, (fld, _) in FLAG_FIELDS.items():
+        ACC_FLAG[cols.index(name)] = fld
     for g in GAMES:
         ACC_CHAR[len(cols)] = g
         cols.append(f"{g}닉")
@@ -73,7 +81,8 @@ def status_text(a: Account) -> str:
 
 def account_values(a: Account, show_pw: bool, worker_names: dict, uses: list[str]) -> list[str]:
     vals = ["● " + status_text(a), " · ".join(u or NO_USE for u in uses), a.owner, a.contact, a.provider, a.login_id,
-            a.password if show_pw else ("●" * 6 if a.password else ""), a.tag]
+            a.password if show_pw else ("●" * 6 if a.password else ""),
+            FLAG_MARK if a.has_otp else "", FLAG_MARK if a.fixed_pc else "", a.tag]
     for g in GAMES:
         cs = a.chars(g)
         vals += [_nick(cs), cs[0].lj if cs else ""]
@@ -101,7 +110,19 @@ def fill_account_cells(table: QTableWidget, row: int, offset: int, a: Account, s
             it.setFont(bold)
         elif i == USE_COL:
             it.setData(USES_ROLE, list(uses))
-            it.setToolTip("눌러서 용도(게임) 바꾸기" if uses else "작업장 자리에 넣으면 용도를 정할 수 있어요")
+            bad = [g for g in dict.fromkeys(uses) if g and a.ban(g).active()]
+            it.setData(BAN_USES_ROLE, bad)
+            tip = "눌러서 용도(게임) 바꾸기" if uses else "작업장 자리에 넣으면 용도를 정할 수 있어요"
+            if bad:
+                tip = "\n".join(f"{WARN} {a.ban_note(g)} — 용도(게임)를 다른 게임으로 바꿔 주세요" for g in bad) + "\n\n" + tip
+            it.setToolTip(tip)
+        elif i in ACC_FLAG:
+            it.setTextAlignment(Qt.AlignCenter)
+            name = ACCOUNT_COLUMNS[i]
+            it.setToolTip((FLAG_FIELDS[name][1] if v else f"{name} 없음") + "\n눌러서 있음/없음 바꾸기")
+            color = T("faint") if unusable else T("success")
+            if v:
+                it.setFont(bold)
         elif unusable:
             color = T("faint")
         elif i in ACC_BAN and v:
@@ -394,6 +415,29 @@ class CharClicks(QObject):
         return n == 2 and time.monotonic() - self._edit_time < QApplication.doubleClickInterval() / 1000
 
 
+def flag_menu(parent, acc: Account, field: str, on_set) -> QMenu:
+    """OTP / 지정PC 칸을 눌렀을 때: 있음 / 없음. on_set(True/False)"""
+    name = next(n for n, (f, _) in FLAG_FIELDS.items() if f == field)
+    cur = bool(getattr(acc, field))
+    m = QMenu(parent)
+    m.setAttribute(Qt.WA_DeleteOnClose)
+    m.addSection(f"{acc.login_id} · {name}")
+    for val, text in ((True, f"{name} 있음"), (False, f"{name} 없음")):
+        a = m.addAction(text + ("  ✓" if val == cur else ""))
+        a.setEnabled(val != cur)
+        a.triggered.connect(lambda _=False, v=val: on_set(v))
+    return m
+
+
+def flag_apply(a: Account, field: str, value: bool) -> Account | None:
+    """OTP / 지정PC를 바꾼 새 계정 (그대로면 None)."""
+    if bool(getattr(a, field)) == value:
+        return None
+    q = copy.deepcopy(a)
+    setattr(q, field, value)
+    return q
+
+
 def usage_menu(parent, acc: Account, locs: list[Location], on_pick) -> QMenu:
     """용도(게임) 고르기 메뉴. locs: 바꿀 수 있는 자리들 (여러 개면 자리별로 나눠 보여 줌). on_pick(자리, 게임)"""
     m = QMenu(parent)
@@ -402,8 +446,10 @@ def usage_menu(parent, acc: Account, locs: list[Location], on_pick) -> QMenu:
         sub = m.addMenu(f"{loc.text()}  ({loc.game or NO_USE})") if len(locs) > 1 else m
         other = {x.game: x.slot for x in acc.locations if (x.pc_id, x.slot) != (loc.pc_id, loc.slot)}
         for g in GAMES:
+            ban = acc.ban(g)
+            stop = (f"  {WARN} 정지" + (f" ~{ban.until}" if ban.until else "")) if ban.active() else ""
             a = sub.addAction(game_icon(g), g.replace("&", "&&") + (f"  ({other[g]}자리에서 사용 중)" if g in other else "")
-                              + ("  ✓" if g == loc.game else ""))
+                              + stop + ("  ✓" if g == loc.game else ""))
             a.setEnabled(g not in other)
             a.triggered.connect(lambda _=False, loc=loc, g=g: on_pick(loc, g))
         if loc.game and not other:

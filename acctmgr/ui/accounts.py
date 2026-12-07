@@ -17,10 +17,13 @@ from ..models import (
     DEFAULT_GAMES, GAMES, Location, set_games, STATUS_AUTH, STATUS_AVAILABLE, STATUS_BANNED, STATUS_IN_USE, STATUS_WITHDRAWN, Account, norm_login,
 )
 from .bg import bg, reload_async
-from .common import FlowLayout, GridDelegate, button, copy_text, group, muted, page_header, px, run_safely, style_table
+from .common import (
+    WARN, FlowLayout, GridDelegate, T, button, confirm_banned_game, copy_text, group, muted, page_header, px, run_safely,
+    style_table,
+)
 from .dialogs import AccountDialog, CharacterDialog
 from .sheet import (
-    ACC_CHAR, ACCOUNT_COLUMNS, ID_ROLE, USE_COL, CharClicks, SheetNav, cap_widths, fill_account_cells, inline_apply,
+    ACC_CHAR, ACC_FLAG, ACCOUNT_COLUMNS, ID_ROLE, USE_COL, CharClicks, flag_apply, flag_menu, SheetNav, cap_widths, fill_account_cells, inline_apply,
     inline_target, inline_value, is_editing, rebuild_columns, usage_menu,
 )
 
@@ -63,10 +66,13 @@ class InlineDelegate(GridDelegate):
         return super().eventFilter(obj, ev)
 
 
+BAN_USE_FILTER = "정지 게임 용도"   # 정지된 게임을 용도로 쓰고 있는 계정 → 용도를 바꿔야 함
+
+
 def filter_names() -> list[str]:
     """필터 버튼: 상태 5가지 + 게임별 정지 + 중복 의심 + 삭제 요청 (게임 목록에 따라 바뀜)"""
     return (["전체", STATUS_AVAILABLE, STATUS_IN_USE, STATUS_BANNED, STATUS_AUTH, STATUS_WITHDRAWN]
-            + [f"{g}정지" for g in GAMES] + ["중복 의심", "삭제 요청"])
+            + [f"{g}정지" for g in GAMES] + [BAN_USE_FILTER, "OTP 있음", "지정PC", "중복 의심", "삭제 요청"])
 
 
 class GamesDialog(QDialog):
@@ -154,6 +160,13 @@ class AccountsTab(QWidget):
         self.req_banner.setCursor(Qt.PointingHandCursor)
         self.req_banner.setVisible(False)
         self.req_banner.mousePressEvent = lambda e: self.filter_btns["삭제 요청"].click()
+        # 정지된 게임을 용도로 쓰고 있는 계정 알림 (용도를 바꿔야 함)
+        self.ban_banner = QLabel()
+        self.ban_banner.setObjectName("hintBox")
+        self.ban_banner.setTextFormat(Qt.RichText)
+        self.ban_banner.setCursor(Qt.PointingHandCursor)
+        self.ban_banner.setVisible(False)
+        self.ban_banner.mousePressEvent = lambda e: self.filter_btns[BAN_USE_FILTER].click()
 
         self.filter_group = QButtonGroup(self)
         self.filter_group.idClicked.connect(lambda _: self._render())
@@ -227,6 +240,7 @@ class AccountsTab(QWidget):
         lay.setSpacing(14)
         lay.addWidget(header)
         lay.addWidget(self.req_banner)
+        lay.addWidget(self.ban_banner)
         lay.addLayout(frow)
         lay.addWidget(self.table, 1)
         lay.addLayout(brow)
@@ -268,6 +282,9 @@ class AccountsTab(QWidget):
             STATUS_BANNED: lambda a: a.status == STATUS_BANNED,
             STATUS_AUTH: lambda a: a.auth_blocked,
             STATUS_WITHDRAWN: lambda a: a.withdrawn,
+            BAN_USE_FILTER: lambda a: bool(a.banned_uses()),
+            "OTP 있음": lambda a: a.has_otp,
+            "지정PC": lambda a: a.fixed_pc,
             "중복 의심": lambda a: a.id in self.dups,
             "삭제 요청": lambda a: a.delete_requested,
         }
@@ -318,6 +335,10 @@ class AccountsTab(QWidget):
         self.req_banner.setVisible(bool(req) and self.repo.me.is_admin)
         self.req_banner.setText(f"<b>근무자가 삭제를 요청한 계정이 {req}개 있어요.</b> "
                                 f"눌러서 확인하고, 계정을 고른 뒤 아래 <b>삭제 승인</b> 또는 <b>삭제 거절</b>을 누르세요.")
+        bad = n[BAN_USE_FILTER]
+        self.ban_banner.setVisible(bool(bad))
+        self.ban_banner.setText(f"<span style='color:{T('danger')}'><b>{WARN} 정지된 게임을 용도로 쓰고 있는 계정이 {bad}개 있어요.</b></span> "
+                                f"게임 종류(용도)를 다른 게임으로 바꿔 주세요. 눌러서 그 계정만 보기")
         for name, b in self.filter_btns.items():
             b.setText(f"{name} {n[name]}")
         self._render()
@@ -391,7 +412,7 @@ class AccountsTab(QWidget):
         """자리의 용도 바꾸기: 화면은 바로, 서버 저장은 뒤에서."""
         a = next((x for x in self.accs if x.id == aid), None)
         cur = next((x for x in a.locations if (x.pc_id, x.slot) == (loc.pc_id, loc.slot)), None) if a else None
-        if cur is None or cur.game == game:
+        if cur is None or cur.game == game or not confirm_banned_game(self, a, game):
             return
         old, cur.game = cur.game, game
         self._send(lambda: self.repo.set_slot_game(cur.pc_id, cur.slot, aid, old, game))
@@ -403,6 +424,14 @@ class AccountsTab(QWidget):
             if m:
                 m.popup(self.table.viewport().mapToGlobal(
                     self.table.visualRect(self.table.model().index(r, c)).bottomLeft()))
+            return
+        if c in ACC_FLAG:
+            a = self._row_account(r)
+            if a is None or a.delete_requested or not self.repo.me.can("can_edit_account"):
+                return
+            aid, fld = a.id, ACC_FLAG[c]
+            flag_menu(self, a, fld, lambda v: self._save_flag(aid, fld, v)).popup(self.table.viewport().mapToGlobal(
+                self.table.visualRect(self.table.model().index(r, c)).bottomLeft()))
             return
         if not self._can_inline(c):
             return
@@ -439,6 +468,17 @@ class AccountsTab(QWidget):
             return
         send = copy.deepcopy(q)            # 서버로 보낼 것 (지금 버전으로)
         q.version = old.version + 1        # 서버가 저장하면 버전이 1 오름 → 연달아 고쳐도 충돌 안 나게 미리 맞춤
+        self.accs[i] = q
+        self._send(lambda: self.repo.save_account(send))
+
+    def _save_flag(self, aid: int, field: str, value: bool) -> None:
+        """OTP / 지정PC 바꾸기: 화면은 바로, 서버 저장은 뒤에서."""
+        i = next((k for k, x in enumerate(self.accs) if x.id == aid), None)
+        q = flag_apply(self.accs[i], field, value) if i is not None else None
+        if q is None:
+            return
+        send = copy.deepcopy(q)
+        q.version = self.accs[i].version + 1
         self.accs[i] = q
         self._send(lambda: self.repo.save_account(send))
 

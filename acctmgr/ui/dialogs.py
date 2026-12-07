@@ -377,6 +377,19 @@ class AccountDialog(QDialog):
         self.auth_blocked.setChecked(a.auth_blocked)
         self.withdrawn = QCheckBox("탈퇴한 계정 (자리에서 빠지고 배정할 수 없어요)")
         self.withdrawn.setChecked(a.withdrawn)
+        self.has_otp = QCheckBox("OTP 있음")
+        self.has_otp.setToolTip("이 계정의 OTP를 우리가 갖고 있어요")
+        self.has_otp.setChecked(a.has_otp)
+        self.fixed_pc = QCheckBox("지정PC")
+        self.fixed_pc.setToolTip("이 계정을 지정PC로 갖고 있어요")
+        self.fixed_pc.setChecked(a.fixed_pc)
+        security = QWidget()
+        sl = QHBoxLayout(security)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(18)
+        sl.addWidget(self.has_otp)
+        sl.addWidget(self.fixed_pc)
+        sl.addStretch(1)
         self.note = QPlainTextEdit(a.note)
         self.note.setMinimumHeight(28)  # 정지 안내가 나오면 비고가 줄어서 창 높이는 그대로
         self.note.setMaximumHeight(70)
@@ -388,6 +401,7 @@ class AccountDialog(QDialog):
         form.addRow("아이디 *", self.login)
         form.addRow("비밀번호", self.pw)
         form.addRow("메월코드", self.tag)
+        form.addRow("보안", security)
         form.addRow(section("상태"))
         for g, f in self.ban_fields.items():
             form.addRow(f"{g}정지", f)
@@ -463,6 +477,8 @@ class AccountDialog(QDialog):
                 return
         a.withdrawn = self.withdrawn.isChecked()
         a.auth_blocked = self.auth_blocked.isChecked()
+        a.has_otp = self.has_otp.isChecked()
+        a.fixed_pc = self.fixed_pc.isChecked()
         a.note = self.note.toPlainText().strip()
         hidden = [c for c in a.characters if c.game not in GAMES]  # 목록에서 뺀 게임의 캐릭터는 그대로 보관
         a.characters = []

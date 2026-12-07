@@ -466,6 +466,7 @@ class PcBoard(QScrollArea):
                 text = " · ".join(bits)
                 tip = (f"MAC: {ag.mac or '(모름 — 예전 실행기)'}"
                        + ("  (이 컴퓨터에 고정됨)" if pc.mac and pc.mac in ag.macs else "  (MAC 미확인)")
+                       + f"\n공인 IP: {ag.public_ip or '(모름)'}"
                        + f"\nWindows PC 이름: {ag.machine}\n실행기 버전: v{ag.version}")
             counts[key] += 1
             card.state.setText(text)
@@ -499,8 +500,9 @@ class PcBoard(QScrollArea):
                 tile.nick.setText((ch.nickname if ch else acc.login_id) + (f"  외 {more}" if more > 0 else ""))
                 _color(tile.nick, None, bold=True)
                 ban = acc.ban(game) if game else None
-                if ban is not None and ban.active():
-                    tile.sub.setText(f"{game} 정지" + (f" ~{ban.until[5:10]}" if ban.until else ""))
+                banned = ban is not None and ban.active()
+                if banned:
+                    tile.sub.setText(f"⚠ {game} 정지" + (f" ~{ban.until[5:10]}" if ban.until else ""))
                     _color(tile.sub, "danger")
                 else:
                     tile.sub.setText(ch.lj if ch else f"[{acc.provider}] {acc.login_id}")
@@ -508,6 +510,7 @@ class PcBoard(QScrollArea):
                 tile.setToolTip(f"{i}자리" + (" (A 로그인)" if i == 1 else " (B 로그인)" if i == 2 else "")
                                 + f"\n[{acc.provider}] {acc.login_id} ({acc.owner or '명의자 없음'})"
                                 + (f"\n{game} 대표: {ch.text()}" if ch else "")
+                                + (f"\n⚠ {acc.ban_note(game)} — 용도(게임)를 바꿔 주세요" if banned else "")
                                 + "\n이미지를 누르면 이미지 넣기·바꾸기")
 
             if s.get("busy"):

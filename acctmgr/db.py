@@ -135,6 +135,8 @@ class Repository:
         # 나중에 생긴 칸 (예전 DB 파일에도 붙인다)
         for sql in ("ALTER TABLE accounts ADD COLUMN auth_blocked INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE accounts ADD COLUMN other_bans TEXT NOT NULL DEFAULT '{}'",
+                    "ALTER TABLE accounts ADD COLUMN has_otp INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE accounts ADD COLUMN fixed_pc INTEGER NOT NULL DEFAULT 0",
                     "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"):
             try:
                 self.conn.execute(sql)
@@ -183,6 +185,7 @@ class Repository:
             pl_ban=Ban(bool(r["pl_banned"]), r["pl_until"]),
             withdrawn=bool(r["withdrawn"]), note=r["note"], version=r["version"],
             auth_blocked=bool(r["auth_blocked"]), extra_bans=bans_from_json(r["other_bans"]),
+            has_otp=bool(r["has_otp"]), fixed_pc=bool(r["fixed_pc"]),
         )
 
     def list_accounts(self) -> list[Account]:
@@ -224,13 +227,15 @@ class Repository:
             norm_login(acc.login_id), acc.password, acc.tag.strip(),
             int(acc.mr_ban.banned), acc.mr_ban.until, int(acc.pl_ban.banned), acc.pl_ban.until,
             int(acc.withdrawn), acc.note, _now(), int(acc.auth_blocked), bans_to_json(acc.extra_bans),
+            int(acc.has_otp), int(acc.fixed_pc),
         )
         with self.conn:
             if acc.id is None:
                 cur = self.conn.execute(
                     """INSERT INTO accounts(owner, contact, provider, login_id, login_key, password, tag,
-                       mr_banned, mr_until, pl_banned, pl_until, withdrawn, note, updated_at, auth_blocked, other_bans)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", vals)
+                       mr_banned, mr_until, pl_banned, pl_until, withdrawn, note, updated_at, auth_blocked, other_bans,
+                       has_otp, fixed_pc)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", vals)
                 acc.id = cur.lastrowid
                 acc.version = 1
                 action = "계정 추가"
@@ -238,7 +243,7 @@ class Repository:
                 cur = self.conn.execute(
                     """UPDATE accounts SET owner=?, contact=?, provider=?, login_id=?, login_key=?, password=?, tag=?,
                        mr_banned=?, mr_until=?, pl_banned=?, pl_until=?, withdrawn=?, note=?, updated_at=?,
-                       auth_blocked=?, other_bans=?, version = version + 1
+                       auth_blocked=?, other_bans=?, has_otp=?, fixed_pc=?, version = version + 1
                        WHERE id=? AND version=?""", vals + (acc.id, acc.version))
                 if cur.rowcount == 0:
                     raise ConflictError("다른 사람이 먼저 이 계정을 수정했어요. 최신 내용을 다시 불러온 뒤 수정하세요.")

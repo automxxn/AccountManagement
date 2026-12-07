@@ -123,6 +123,8 @@ class Account:
     extra_bans: dict = field(default_factory=dict)  # 추가한 게임의 정지 {게임: Ban}
     withdrawn: bool = False
     auth_blocked: bool = False  # 인증불가
+    has_otp: bool = False       # 우리가 OTP를 갖고 있음
+    fixed_pc: bool = False      # 지정PC로 갖고 있음
     note: str = ""
     characters: list[Character] = field(default_factory=list)
     version: int = 0
@@ -201,6 +203,21 @@ class Account:
                 more = len(self.chars(game)) - 1
                 parts.append(f"[{game}] {m.text()}" + (f" 외 {more}" if more else ""))
         return "  ".join(parts)
+
+    def ban_note(self, game: str) -> str:
+        """그 게임이 지금 정지면 '메랜 정지 중 (~2026-12-20)' / '메랜 정지 중 (기한 없음)', 아니면 ''."""
+        b = self.ban(game) if game else None
+        if b is None or not b.active():
+            return ""
+        return f"{game} 정지 중 (" + (f"~{b.until}" if b.until else "기한 없음") + ")"
+
+    def banned_uses(self) -> list[str]:
+        """자리에 넣어 둔 용도(게임) 가운데 지금 정지된 게임들 → 용도를 바꿔야 하는 것."""
+        out = []
+        for g in self.uses:
+            if g and g not in out and self.ban(g).active():
+                out.append(g)
+        return out
 
     def ban_labels(self) -> list[str]:
         return [lab for g in GAMES if (lab := self.ban(g).label(g))]
@@ -406,6 +423,12 @@ class Agent:
     def mac(self) -> str:
         """실행기가 알려 준 그 PC의 대표 MAC ('' = 예전 실행기라 모름)."""
         return norm_mac((self.state or {}).get("mac"))
+
+    @property
+    def public_ip(self) -> str:
+        """실행기가 알려 준 그 PC의 공인 IP ('' = 아직 모름 / 예전 실행기)."""
+        v = (self.state or {}).get("public_ip")
+        return v.strip() if isinstance(v, str) else ""
 
     @property
     def macs(self) -> list[str]:

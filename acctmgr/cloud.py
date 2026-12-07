@@ -490,6 +490,7 @@ class CloudRepository:
             "pl_banned": a.pl_ban.banned, "pl_until": a.pl_ban.until,
             "withdrawn": a.withdrawn, "note": a.note, "worker_id": a.worker_id or "",
             "auth_blocked": a.auth_blocked, "other_bans": json.loads(bans_to_json(a.extra_bans)),
+            "has_otp": a.has_otp, "fixed_pc": a.fixed_pc,
             "characters": [{"id": c.id, "game": c.game, "nickname": c.nickname, "level_job": c.level_job}
                            for c in a.characters if c.text()],
         }
@@ -528,6 +529,7 @@ class CloudRepository:
                 version=r["version"], worker_id=r["worker_id"],
                 delete_requested_at=(r.get("delete_requested_at") or "")[:16].replace("T", " "),
                 auth_blocked=r.get("auth_blocked", False), extra_bans=bans_from_json(r.get("other_bans")),
+                has_otp=bool(r.get("has_otp", False)), fixed_pc=bool(r.get("fixed_pc", False)),
                 delete_requested_by=r.get("delete_requested_by"),
                 characters=[Character(c["game"], c["nickname"], c["level_job"], c["id"]) for c in chars])
         pcs = {r["id"]: r for r in self._get("pcs", {"select": "id,no,name", **self._team_filter()})}

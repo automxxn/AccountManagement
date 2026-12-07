@@ -70,14 +70,16 @@ def px(n: float) -> int:
     return max(1, round(n * _state["scale"]))
 
 
-# 용도(게임) 표시 색 (바탕, 글자). 메랜·플래닛·어스는 고정, 나중에 추가한 게임은 남은 색을 차례로 쓴다.
+# 용도(게임) 표시 색 (바탕, 글자). 메랜·플래닛·어스·바람은 고정, 나중에 추가한 게임은 남은 색을 차례로 쓴다.
 GAME_COLORS = {
-    "light": {"메랜": ("#C2410C", "#FFFFFF"), "플래닛": ("#6D28D9", "#FFFFFF"), "어스": ("#0F766E", "#FFFFFF")},
-    "dark": {"메랜": ("#FF9F43", "#1B1206"), "플래닛": ("#B794FF", "#160B2E"), "어스": ("#2DD4BF", "#04211E")},
+    "light": {"메랜": ("#C2410C", "#FFFFFF"), "플래닛": ("#6D28D9", "#FFFFFF"), "어스": ("#0F766E", "#FFFFFF"),
+              "바람": ("#BE185D", "#FFFFFF")},
+    "dark": {"메랜": ("#FF9F43", "#1B1206"), "플래닛": ("#B794FF", "#160B2E"), "어스": ("#2DD4BF", "#04211E"),
+             "바람": ("#FF7EB6", "#2B0717")},
 }
 MORE_COLORS = {
-    "light": [("#BE185D", "#FFFFFF"), ("#854D0E", "#FFFFFF"), ("#4D7C0F", "#FFFFFF"), ("#475569", "#FFFFFF")],
-    "dark": [("#FF7EB6", "#2B0717"), ("#FFE14D", "#221C00"), ("#BEF264", "#16210A"), ("#CBD5E1", "#0F172A")],
+    "light": [("#0369A1", "#FFFFFF"), ("#854D0E", "#FFFFFF"), ("#4D7C0F", "#FFFFFF"), ("#475569", "#FFFFFF")],
+    "dark": [("#7DD3FC", "#062033"), ("#FFE14D", "#221C00"), ("#BEF264", "#16210A"), ("#CBD5E1", "#0F172A")],
 }
 
 
@@ -471,7 +473,23 @@ class ToggleSwitch(QAbstractButton):
 
 
 USES_ROLE = Qt.UserRole + 5   # 용도 칸: 게임 이름 목록 ('' = 아직 안 정함)
+BAN_USES_ROLE = Qt.UserRole + 6   # 용도 칸: 그 가운데 정지된 게임들 (경고 표시)
 NO_USE = "미정"
+WARN = "⚠"
+
+
+def confirm_banned_game(parent, acc, game: str) -> bool:
+    """정지 중인 게임을 용도로 고르면 한 번 물어본다. 정지가 아니면 그냥 True."""
+    note = acc.ban_note(game) if (acc is not None and game) else ""
+    if not note:
+        return True
+    box = QMessageBox(QMessageBox.Warning, "정지 중인 게임",
+                      f"{acc.login_id} 계정은 {note}이에요.\n\n그래도 이 자리를 {game} 용도로 정할까요?",
+                      QMessageBox.Yes | QMessageBox.No, parent)
+    box.button(QMessageBox.Yes).setText(f"그래도 {game} 용도로")
+    box.button(QMessageBox.No).setText("취소")
+    box.setDefaultButton(QMessageBox.No)
+    return box.exec() == QMessageBox.Yes
 
 
 def game_icon(game: str) -> QIcon:
@@ -488,20 +506,24 @@ def game_icon(game: str) -> QIcon:
     return QIcon(pm)
 
 
-def use_chips(current: str, on_pick, taken: dict | None = None) -> QWidget:
-    """용도(게임) 고르기 단추들. 고른 것은 그 게임 색으로 채워진다. taken: {게임: 못 고르는 이유}"""
+def use_chips(current: str, on_pick, taken: dict | None = None, banned: dict | None = None) -> QWidget:
+    """용도(게임) 고르기 단추들. 고른 것은 그 게임 색으로 채워진다.
+    taken: {게임: 못 고르는 이유}, banned: {게임: '메랜 정지 중 (~날짜)'} → ⚠ 표시 (고를 수는 있음)"""
     from ..models import GAMES
     w = QWidget()
     row = FlowLayout(w, spacing=px(6))
     for g in GAMES:
         why = (taken or {}).get(g)
-        b = button(g, "", None, why or f"이 자리를 {g} 용도로 써요")
+        ban = (banned or {}).get(g)
+        b = button(f"{WARN} {g}" if ban else g, "", None,
+                   why or (f"{ban}\n고르면 정말 정할지 한 번 더 물어봐요" if ban else f"이 자리를 {g} 용도로 써요"))
         bg, fg = game_colors(g)
         on = g == current
         if why:
             b.setEnabled(False)
         else:
-            b.setStyleSheet(f"QPushButton {{ border: 2px solid {bg}; border-radius: {px(8)}px; font-weight: bold; "
+            edge = T("danger") if ban else bg
+            b.setStyleSheet(f"QPushButton {{ border: 2px solid {edge}; border-radius: {px(8)}px; font-weight: bold; "
                             f"padding: {px(5)}px {px(14)}px; "
                             + (f"background: {bg}; color: {fg}; }}" if on else f"background: transparent; color: {bg}; }}"))
         b.setProperty("game", g)
@@ -520,7 +542,8 @@ class GridDelegate(QStyledItemDelegate):
         s = super().sizeHint(option, index)
         uses = index.data(USES_ROLE)
         if uses:
-            s.setWidth(sum(self._pill_width(option.font, u) + px(4) for u in uses))
+            bad = index.data(BAN_USES_ROLE) or ()
+            s.setWidth(sum(self._pill_width(option.font, self._pill_text(u, bad)) + px(4) for u in uses))
         s.setWidth(s.width() + 2 * px(self.PAD))
         return s
 
@@ -530,11 +553,16 @@ class GridDelegate(QStyledItemDelegate):
         f.setBold(True)
         return f
 
+    @staticmethod
+    def _pill_text(u: str, bad) -> str:
+        return f"{WARN} {u}" if u and u in bad else (u or NO_USE)
+
     def _pill_width(self, font, text: str) -> int:
         return QFontMetrics(self._pill_font(font)).horizontalAdvance(text or NO_USE) + px(18)
 
-    def _paint_uses(self, painter, rect, font, uses) -> None:
-        """용도(게임) 딱지: 게임마다 다른 색. 아직 안 정했으면 테두리만."""
+    def _paint_uses(self, painter, rect, font, uses, bad=()) -> None:
+        """용도(게임) 딱지: 게임마다 다른 색. 아직 안 정했으면 테두리만.
+        bad: 정지된 게임 → 빨간 테두리 + ⚠ (용도를 바꿔야 한다는 경고)"""
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         f = self._pill_font(font)
@@ -542,7 +570,8 @@ class GridDelegate(QStyledItemDelegate):
         h = min(rect.height() - px(8), QFontMetrics(f).height() + px(6))
         x = rect.left()
         for u in uses:
-            w = self._pill_width(font, u)
+            text = self._pill_text(u, bad)
+            w = self._pill_width(font, text)
             r = QRectF(x + 0.5, rect.center().y() - h / 2 + 0.5, w - 1, h)
             if u:
                 bg, fg = game_colors(u)
@@ -553,8 +582,12 @@ class GridDelegate(QStyledItemDelegate):
                 painter.setPen(QPen(QColor(T("input_border")), 1))
                 painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(r, h / 2, h / 2)
+            if u and u in bad:
+                painter.setPen(QPen(QColor(T("danger")), px(2)))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(r.adjusted(-1, -1, 1, 1), h / 2 + 1, h / 2 + 1)
             painter.setPen(QColor(fg))
-            painter.drawText(r, Qt.AlignCenter, u or NO_USE)
+            painter.drawText(r, Qt.AlignCenter, text)
             x += w + px(4)
         painter.restore()
 
@@ -569,7 +602,7 @@ class GridDelegate(QStyledItemDelegate):
         opt.rect = r.adjusted(pad, 0, -pad, 0)
         uses = index.data(USES_ROLE)
         if uses:
-            self._paint_uses(painter, opt.rect, opt.font, uses)
+            self._paint_uses(painter, opt.rect, opt.font, uses, index.data(BAN_USES_ROLE) or ())
         else:
             super().paint(painter, opt, index)
         painter.save()

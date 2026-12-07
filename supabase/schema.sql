@@ -117,6 +117,9 @@ create table if not exists public.accounts (
 
 -- 인증불가: 아이디/비번은 있지만 인증을 못 해서 쓸 수 없는 계정 (탈퇴처럼 취급, 풀면 다시 사용)
 alter table public.accounts add column if not exists auth_blocked boolean not null default false;
+-- 보안: 우리가 OTP를 갖고 있는 계정 / 지정PC로 갖고 있는 계정 (보기용 표시)
+alter table public.accounts add column if not exists has_otp boolean not null default false;
+alter table public.accounts add column if not exists fixed_pc boolean not null default false;
 -- 메랜/플래닛 말고 나중에 추가한 게임의 정지 정보: {"게임이름": {"banned": true, "until": "2027-01-01 12:00"}}
 alter table public.accounts add column if not exists other_bans jsonb not null default '{}'::jsonb;
 
@@ -482,13 +485,14 @@ begin
     if v_id is null then
         insert into accounts (team_id, owner, contact, provider, login_id, login_key, password, tag,
                               mr_banned, mr_until, pl_banned, pl_until, withdrawn, note,
-                              auth_blocked, other_bans)
+                              auth_blocked, other_bans, has_otp, fixed_pc)
         values (v_team, trim(coalesce(p ->> 'owner', '')), trim(coalesce(p ->> 'contact', '')), v_prov,
                 trim(p ->> 'login_id'), v_key, coalesce(p ->> 'password', ''), trim(coalesce(p ->> 'tag', '')),
                 coalesce((p ->> 'mr_banned')::boolean, false), coalesce(p ->> 'mr_until', ''),
                 coalesce((p ->> 'pl_banned')::boolean, false), coalesce(p ->> 'pl_until', ''),
                 coalesce((p ->> 'withdrawn')::boolean, false), coalesce(p ->> 'note', ''),
-                coalesce((p ->> 'auth_blocked')::boolean, false), coalesce(p -> 'other_bans', '{}'::jsonb))
+                coalesce((p ->> 'auth_blocked')::boolean, false), coalesce(p -> 'other_bans', '{}'::jsonb),
+                coalesce((p ->> 'has_otp')::boolean, false), coalesce((p ->> 'fixed_pc')::boolean, false))
         returning id into v_id;
         perform _log('계정 추가', _acc_label(v_id), v_team);
     else
@@ -501,6 +505,9 @@ begin
             withdrawn = coalesce((p ->> 'withdrawn')::boolean, false), note = coalesce(p ->> 'note', ''),
             auth_blocked = coalesce((p ->> 'auth_blocked')::boolean, false),
             other_bans = coalesce(p -> 'other_bans', '{}'::jsonb),
+            -- 예전 AM은 이 값을 안 보낸다 → 그대로 둠
+            has_otp = coalesce((p ->> 'has_otp')::boolean, has_otp),
+            fixed_pc = coalesce((p ->> 'fixed_pc')::boolean, fixed_pc),
             version = version + 1, updated_at = now()
         where id = v_id;
         perform _log('계정 수정', _acc_label(v_id), v_team);
@@ -1277,13 +1284,14 @@ begin
     for a in select * from jsonb_array_elements(p -> 'accounts') loop
         insert into accounts (team_id, owner, contact, provider, login_id, login_key, password, tag,
                               mr_banned, mr_until, pl_banned, pl_until, withdrawn, note,
-                              auth_blocked, other_bans)
+                              auth_blocked, other_bans, has_otp, fixed_pc)
         values (p_team, coalesce(a ->> 'owner', ''), coalesce(a ->> 'contact', ''), coalesce(a ->> 'provider', ''),
                 trim(a ->> 'login_id'), lower(trim(a ->> 'login_id')), coalesce(a ->> 'password', ''),
                 coalesce(a ->> 'tag', ''), coalesce((a ->> 'mr_banned')::boolean, false), coalesce(a ->> 'mr_until', ''),
                 coalesce((a ->> 'pl_banned')::boolean, false), coalesce(a ->> 'pl_until', ''),
                 coalesce((a ->> 'withdrawn')::boolean, false), coalesce(a ->> 'note', ''),
-                coalesce((a ->> 'auth_blocked')::boolean, false), coalesce(a -> 'other_bans', '{}'::jsonb))
+                coalesce((a ->> 'auth_blocked')::boolean, false), coalesce(a -> 'other_bans', '{}'::jsonb),
+                coalesce((a ->> 'has_otp')::boolean, false), coalesce((a ->> 'fixed_pc')::boolean, false))
         returning id into v_id;
         ids := ids || v_id;
         k := 0;
@@ -1841,12 +1849,21 @@ update public.agents a set team_id = p.team_id from public.pcs p
  where a.pc_id = p.id and a.team_id is distinct from p.team_id;
 
 -- 한 번만: 모든 팀의 게임 목록에 '어스' 넣기 (나중에 게임 종류 관리에서 빼면 다시 안 생김)
-alter table public.teams alter column games set default '["메랜","플래닛","어스"]'::jsonb;
+alter table public.teams alter column games set default '["메랜","플래닛","어스","바람"]'::jsonb;
 do $$
 begin
     if not exists (select 1 from public.app_settings where key = 'game_earth_added') then
         update public.teams set games = games || '["어스"]'::jsonb where not games @> '["어스"]'::jsonb;
         insert into public.app_settings (key, value) values ('game_earth_added', '1');
+    end if;
+end $$;
+
+-- 한 번만: 모든 팀의 게임 목록에 '바람'(바람의나라) 넣기 (빼면 다시 안 생김)
+do $$
+begin
+    if not exists (select 1 from public.app_settings where key = 'game_baram_added') then
+        update public.teams set games = games || '["바람"]'::jsonb where not games @> '["바람"]'::jsonb;
+        insert into public.app_settings (key, value) values ('game_baram_added', '1');
     end if;
 end $$;
 
