@@ -966,16 +966,19 @@ class WorkplaceTab(QWidget):
     def _pc_tools(self, pc: PC, slot: int | None = None) -> None:
         """패널 맨 위: 이 컴퓨터 수정, 자리 추가/삭제, 자리 서로 바꾸기."""
         can_edit = self.repo.me.can("can_edit_pc")
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        row = FlowLayout(spacing=6)   # 패널이 좁아서 버튼이 많으면 다음 줄로 (글자가 잘리지 않게)
         row.addWidget(button("컴퓨터 수정" if can_edit else "컴퓨터 정보", "", lambda: self.edit_pc(pc)))
         if can_edit:
             row.addWidget(button("번호 바꾸기", "", lambda: self.swap_numbers(pc),
                                  "다른 컴퓨터와 번호를 서로 바꿔요 (계정·정보·실행기는 각 컴퓨터에 그대로 붙어서 함께 옮겨져요)"))
             row.addWidget(button("+ 자리", "", lambda: self.change_slots(pc, +1), "이 컴퓨터에 계정 자리를 하나 더 만들어요"))
             if pc.slot_count > MIN_SLOTS:
-                row.addWidget(button("- 자리", "", lambda: self.change_slots(pc, -1), "맨 아래 자리를 없애요 (비어 있을 때만)"))
-        row.addStretch(1)
+                if slot and slot <= len(pc.slots) and pc.slots[slot - 1] is None:
+                    row.addWidget(button(f"- {slot}자리", "", lambda: self.change_slots(pc, -1, slot),
+                                         "이 빈 자리를 없애요. 아래 자리 계정은 한 칸씩 위로 올라와요"))
+                else:
+                    row.addWidget(button("- 자리", "", lambda: self.change_slots(pc, -1),
+                                         "맨 아래 빈 자리를 없애요. 그 아래 자리 계정은 한 칸씩 위로 올라와요"))
         self.panel_lay.addLayout(row)
         swap = self._swap_button(pc, slot)
         if swap:
@@ -1381,18 +1384,46 @@ class WorkplaceTab(QWidget):
         self._redraw()
         self._server("자리 바꾸기", self.repo.swap_slots, pc_id, a, b, acc_a, acc_b, game_a, game_b)
 
-    def change_slots(self, pc: PC, delta: int) -> None:
-        """자리 추가(+1) / 맨 아래 자리 삭제(-1). 최소 MIN_SLOTS개."""
+    def change_slots(self, pc: PC, delta: int, slot: int | None = None) -> None:
+        """자리 추가(+1) / 빈 자리 삭제(-1). 최소 MIN_SLOTS개.
+        삭제: slot이 빈 자리면 그 자리, 아니면 맨 아래 빈 자리를 없애고
+        그 아래 자리 계정(용도 포함)은 한 칸씩 위로 올린다. 예) 1·4자리에 계정, 2자리 삭제 → 4자리 계정이 3자리로."""
         new = pc.slot_count + delta
         if new < MIN_SLOTS:
             return
-        if delta < 0 and pc.slots and pc.slots[-1] is not None:
-            QMessageBox.information(self, "자리 삭제",
-                                    f"맨 아래 {pc.slot_count}자리에 계정이 들어 있어요. 먼저 빼거나 옮긴 뒤 삭제하세요.")
-            return
         q = copy.deepcopy(pc)
         q.slot_count = new
-        if run_safely(self, self.repo.save_pc, q):
+        if delta > 0:
+            if run_safely(self, self.repo.save_pc, q):
+                self._after_change()
+            else:
+                self.reload_later()
+            return
+        empty = [i for i in range(1, len(pc.slots) + 1) if pc.slots[i - 1] is None]
+        if not empty:
+            QMessageBox.information(self, "자리 삭제",
+                                    "빈 자리가 없어요. 없앨 자리의 계정을 먼저 빼거나 옮긴 뒤 삭제하세요.")
+            return
+        gone = slot if slot in empty else empty[-1]
+        # 빈 자리를 맨 아래까지 한 칸씩 내려 보낸다 (= 아래 계정들이 한 칸씩 올라옴). 서버에는 자리 바꾸기로 차례로 저장
+        slots, uses = list(pc.slots), list(pc.uses)
+        steps = []
+        for b in range(gone + 1, len(slots) + 1):
+            a = b - 1
+            if slots[b - 1] is not None:
+                steps.append((a, b, slots[a - 1], slots[b - 1], uses[a - 1], uses[b - 1]))
+            slots[a - 1], slots[b - 1] = slots[b - 1], slots[a - 1]
+            uses[a - 1], uses[b - 1] = uses[b - 1], uses[a - 1]
+
+        def work():
+            for a, b, acc_a, acc_b, game_a, game_b in steps:
+                self.repo.swap_slots(pc.id, a, b, acc_a, acc_b, game_a, game_b)
+            self.repo.save_pc(q)
+
+        if self.selected and self.selected[0] == pc.id and self.selected[1] >= gone:
+            s = self.selected[1]
+            self.selected = (pc.id, min(s - 1 if s > gone else s, new))
+        if run_safely(self, work):
             self._after_change()
         else:
             self.reload_later()
