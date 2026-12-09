@@ -1880,7 +1880,7 @@ update public.agents a set team_id = p.team_id from public.pcs p
  where a.pc_id = p.id and a.team_id is distinct from p.team_id;
 
 -- 한 번만: 모든 팀의 게임 목록에 '어스' 넣기 (나중에 게임 종류 관리에서 빼면 다시 안 생김)
-alter table public.teams alter column games set default '["메랜","플래닛","어스","바람"]'::jsonb;
+alter table public.teams alter column games set default '["메랜","플래닛","어스","바람","아르테일"]'::jsonb;
 do $$
 begin
     if not exists (select 1 from public.app_settings where key = 'game_earth_added') then
@@ -1895,6 +1895,15 @@ begin
     if not exists (select 1 from public.app_settings where key = 'game_baram_added') then
         update public.teams set games = games || '["바람"]'::jsonb where not games @> '["바람"]'::jsonb;
         insert into public.app_settings (key, value) values ('game_baram_added', '1');
+    end if;
+end $$;
+
+-- 한 번만: 모든 팀의 게임 목록에 '아르테일' 넣기 (빼면 다시 안 생김)
+do $$
+begin
+    if not exists (select 1 from public.app_settings where key = 'game_artale_added') then
+        update public.teams set games = games || '["아르테일"]'::jsonb where not games @> '["아르테일"]'::jsonb;
+        insert into public.app_settings (key, value) values ('game_artale_added', '1');
     end if;
 end $$;
 
