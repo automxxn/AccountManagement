@@ -4,7 +4,8 @@ from __future__ import annotations
 from PySide6.QtCore import Property, QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton, QStyle,
+    QAbstractButton, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton,
+    QSizePolicy, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -266,6 +267,10 @@ QFrame#cmdBlock QFrame#vline {{ margin: {p(3)}px 0; }}
 QLabel#cmdTitle {{ font-weight: bold; font-size: {p(13)}px; }}
 QFrame#cmdBlock[main="true"] QLabel#cmdTitle {{ color: {c['accent_text']}; }}
 {_tone_rules()}
+QPushButton#foldBtn {{ background: transparent; border: none; border-radius: 6px; padding: {p(3)}px {p(8)}px;
+    font-weight: bold; color: {c['ink']}; text-align: left; }}
+QPushButton#foldBtn:hover {{ background: {c['hover']}; }}
+QFrame#foldLine {{ background: {c['line']}; border: none; }}
 
 QFrame#pcRow {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 12px; }}
 QFrame#pcRow[active="true"] {{ border: 1px solid {c['accent_line']}; }}
@@ -277,12 +282,12 @@ QFrame#pcCard[checked="true"] {{ border-color: {c['accent']}; background: {c['ac
 QFrame#cardSlot {{ background: {c['surface2']}; border: 1px solid {c['line']}; border-radius: 8px; }}
 QFrame#pcCard[off="true"] QFrame#cardSlot {{ background: {c['slot_empty']}; }}
 QFrame#cardLine {{ background: {c['line']}; border: none; }}
-QLabel#cardNo {{ font-size: {p(17)}px; font-weight: bold; color: {c['accent_text']}; }}
+QLabel#cardNo {{ font-size: {p(15)}px; font-weight: bold; color: {c['accent_text']}; }}
 QFrame#pcCard[off="true"] QLabel#cardNo {{ color: {c['muted']}; }}
-QLabel#cardName {{ font-size: {p(15)}px; font-weight: bold; }}
+QLabel#cardName {{ font-size: {p(14)}px; font-weight: bold; }}
 QLabel#cardTag {{ color: {c['muted']}; font-size: {p(12)}px; font-weight: bold; }}
-QLabel#cardAcc {{ font-size: {p(14)}px; }}
-QLabel#cardSmall {{ font-size: {p(13)}px; }}
+QLabel#cardAcc {{ font-size: {p(13)}px; }}
+QLabel#cardSmall {{ font-size: {p(12)}px; }}
 QPushButton#cardBtn {{ padding: {p(2)}px {p(8)}px; font-size: {p(13)}px; border-radius: 6px; }}
 QLabel#pcName {{ font-size: {p(16)}px; font-weight: bold; }}
 QFrame#slot {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 9px; }}
@@ -934,6 +939,102 @@ def block(title: str, *widgets, tip: str = "", main: bool = False, icon: str = "
         else:
             h.addWidget(muted(x) if isinstance(x, str) else x)
     return f
+
+
+class BlockGrid(QWidget):
+    """버튼 묶음을 오와 열을 맞춰 깔기: 묶음마다 같은 폭, 한 줄에 max_cols개 (창이 좁으면 줄여서).
+    묶음 이름 칸도 모두 같은 폭이라 버튼이 세로로 줄을 맞춘다."""
+
+    def __init__(self, blocks, max_cols: int = 3, spacing: int = 8):
+        super().__init__()
+        self.blocks = [b for b in blocks if b is not None]
+        self.max_cols = max_cols
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(spacing)
+        self._cols = None
+        for b in self.blocks:
+            b.layout().addStretch(1)      # 버튼은 왼쪽부터, 남는 자리는 오른쪽
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+
+    def relayout(self, force: bool = False) -> None:
+        labs = [lab for b in self.blocks for lab in b.findChildren(QLabel, "cmdTitle")]
+        for lab in labs:
+            lab.setMinimumWidth(0)
+        tw = max((lab.sizeHint().width() for lab in labs), default=0)
+        for lab in labs:
+            lab.setMinimumWidth(tw)
+        ws = [b.sizeHint().width() for b in self.blocks]
+        if not ws:
+            return
+        self.setMinimumWidth(max(ws))     # 이보다 좁아지면 한 줄에 1개
+        sp = self.grid.spacing()
+        for n in range(min(self.max_cols, len(ws)), 0, -1):   # 열마다 그 열에서 가장 넓은 묶음 폭 → 다 들어가는 가장 많은 열
+            cols = [max(ws[c::n]) for c in range(n)]
+            if sum(cols) + sp * (n - 1) <= self.width() or n == 1:
+                break
+        if (n, cols) == self._cols and not force:
+            return
+        self._cols = (n, cols)
+        for b in self.blocks:
+            self.grid.removeWidget(b)
+        for c in range(self.max_cols):
+            self.grid.setColumnStretch(c, 1 if c < n else 0)
+            self.grid.setColumnMinimumWidth(c, cols[c] if c < n else 0)
+        for i, b in enumerate(self.blocks):
+            self.grid.addWidget(b, i // n, i % n)
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self.relayout()
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self.relayout(force=True)
+
+
+class Fold(QWidget):
+    """접기/펼치기 칸: 머리줄의 [▾ 이름]을 누르면 아래 내용을 접거나 편다.
+    head_widgets = 머리줄 오른쪽에 늘 보이는 것들 (접어도 보임). on_toggle(열림) 으로 알려 줌."""
+
+    def __init__(self, title: str, body: QWidget, opened: bool = True, head_widgets=(), on_toggle=None, tip: str = ""):
+        super().__init__()
+        self.title = title
+        self.body = body
+        self.on_toggle = on_toggle
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(px(6))
+        self.head = QWidget()
+        h = QHBoxLayout(self.head)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(px(8))
+        self.btn = QPushButton()
+        self.btn.setObjectName("foldBtn")
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.setToolTip(tip or "눌러서 접기 / 펼치기")
+        self.btn.clicked.connect(lambda: self.set_open(not self.opened))
+        h.addWidget(self.btn)
+        for w in head_widgets:
+            h.addWidget(w)
+        line = QFrame()
+        line.setObjectName("foldLine")
+        line.setFixedHeight(1)
+        h.addWidget(line, 1, Qt.AlignVCenter)
+        v.addWidget(self.head)
+        v.addWidget(body, 1)
+        self.opened = not opened
+        self.set_open(opened, notify=False)
+
+    def set_open(self, on: bool, notify: bool = True) -> None:
+        if on == self.opened:
+            return
+        self.opened = on
+        self.btn.setText(("▼  " if on else "▶  ") + self.title + ("" if on else "  (접힘 · 눌러서 펼치기)"))
+        self.body.setVisible(on)
+        if notify and self.on_toggle:
+            self.on_toggle(on)
 
 
 def group(*widgets, spacing: int = 6) -> QWidget:

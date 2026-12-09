@@ -9,7 +9,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QMenu,
@@ -23,7 +23,7 @@ from .. import logsetup
 from ..db import RepoError
 from ..models import AGENT_KINDS, COMMAND_STATUS, GAMES, Agent
 from .common import (
-    T, FlowLayout, ToggleSwitch, block, button, refresh_block_icons, fit_columns, fit_rows, group, muted, page_header, px, run_safely, style_table,
+    T, BlockGrid, FlowLayout, Fold, ToggleSwitch, block, button, refresh_block_icons, fit_columns, fit_rows, group, muted, page_header, px, run_safely, style_table,
     wheel_only_when_focused, zoom_rows,
 )
 from . import sheet as _sheet
@@ -855,28 +855,27 @@ class AgentsTab(QWidget):
         hint.setWordWrap(True)
         hint.setObjectName("hintBox")
 
-        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 창이 좁으면 묶음 단위로 다음 줄로 넘어감 (잘리지 않게)
+        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 묶음은 모두 같은 폭으로 한 줄에 3개씩 (오와 열을 맞춤)
         def send(kind: str, text: str = "", kind_style: str = "", tip: str = ""):
             return button(text or AGENT_KINDS[kind], kind_style, lambda _=False, k=kind: self._send_checked(k), tip)
 
-        bar = FlowLayout(spacing=px(8))
         self.all_box = QCheckBox("전체 선택")
         self.all_box.toggled.connect(self._check_all)
         self.sel_label = muted(self._sel_text())
-        bar.addWidget(block("보낼 컴퓨터", self.all_box, self.sel_label, icon="pc",
-                            tip="아래 버튼은 체크한 컴퓨터들에 한 번에 보내요. 체크한 게 없으면 표에서 고른 컴퓨터 1대에 보내요"))
+        sel_block = block("보낼 컴퓨터", self.all_box, self.sel_label, icon="pc",
+                          tip="아래 버튼은 체크한 컴퓨터들에 한 번에 보내요. 체크한 게 없으면 표에서 고른 컴퓨터 1대에 보내요")
         more = button("다른 자리", "primary", None,
                       "그 컴퓨터 3자리부터의 계정으로 로그인 (실행기 26.12.7.1부터 돼요)")
         more_menu = QMenu(more)
         more_menu.aboutToShow.connect(lambda menu=more_menu: self._fill_slot_menu(menu))   # 자리 수가 바뀔 수 있어서 열 때마다 채움
         more.setMenu(more_menu)
-        bar.addWidget(block("LD CLOUD", send("start"), send("restart"), send("close"), "|",
-                            send("login_a", kind_style="primary", tip="그 컴퓨터 1자리 계정으로 로그인"),
-                            send("login_b", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), more, "|",
-                            send("stop", "중지", "danger", "하던 작업을 멈추고 기다리는 명령을 취소해요"),
-                            icon="ld", tone="ld", tip="클라우드 열기·재시작·닫기와 A/B 계정 로그인"))
+        ld_block = block("LD CLOUD", send("start"), send("restart"), send("close"), "|",
+                         send("stop", "중지", "danger", "하던 작업을 멈추고 기다리는 명령을 취소해요"),
+                         icon="ld", tone="ld", tip="클라우드 열기·재시작·닫기, 하던 작업 중지")
+        login_block = block("로그인", send("login_a", kind_style="primary", tip="그 컴퓨터 1자리 계정으로 로그인"),
+                            send("login_b", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), more,
+                            icon="ld", tone="ld", tip="LD CLOUD에 그 컴퓨터 자리 계정으로 로그인 (A = 1자리, B = 2자리)")
 
-        bar2 = FlowLayout(spacing=px(8))
         amp = []
         for kind, text in (("amp_run", "실행"), ("amp_stop", "종료")):
             b = button(text, "", None, "어느 게임의 AMP인지 골라요 (실행기 [설정]에서 게임별 AMP를 정해 둬야 해요)")
@@ -884,14 +883,14 @@ class AgentsTab(QWidget):
             m.aboutToShow.connect(lambda k=kind, menu=m: self._fill_amp_menu(k, menu))   # 팀마다 게임이 달라서 열 때마다 채움
             b.setMenu(m)
             amp.append(b)
-        bar2.addWidget(block("AMP", *amp, icon="amp", tone="amp", tip="게임별 AMP 실행·종료"))
-        bar2.addWidget(block("MAP", send("map_run", "실행"), send("map_stop", "종료"), icon="map", tone="map"))
+        amp_block = block("AMP", *amp, icon="amp", tone="amp", tip="게임별 AMP 실행·종료")
+        map_block = block("MAP", send("map_run", "실행"), send("map_stop", "종료"), icon="map", tone="map")
         mem_tip = ("그 PC에 깔린 Mem Reduct를 실행기가 찾아서 써요 (설치 위치가 달라도 돼요).\n"
                    "메모리 정리 = Mem Reduct의 [메모리 정리] 버튼과 같은 정리예요. Mem Reduct가 꺼져 있어도 돼요 (10~30초)\n"
                    "실행기 26.12.3.1부터 돼요")
-        bar2.addWidget(block("Mem Reduct", send("memreduct_run", "실행", tip=mem_tip),
-                             send("memreduct_clean", "메모리 정리", tip=mem_tip),
-                             send("memreduct_stop", "종료", tip=mem_tip), icon="mem", tone="mem", tip=mem_tip))
+        mem_block = block("Mem Reduct", send("memreduct_run", "실행", tip=mem_tip),
+                          send("memreduct_clean", "메모리 정리", tip=mem_tip),
+                          send("memreduct_stop", "종료", tip=mem_tip), icon="mem", tone="mem", tip=mem_tip)
         wb = button("창", "", None, "체크한 컴퓨터의 실행기 창을 화면에 띄우거나 트레이로 보내요 (그 PC에 들어가지 않아도 돼요)")
         wm = QMenu(wb)
         wm.addAction("창 열기 (화면에 띄우기)", lambda: self._send_checked("window_show"))
@@ -908,16 +907,13 @@ class AgentsTab(QWidget):
                          button("재부팅", "danger", self._reboot, reboot_tip), icon="pc",
                          tip="Windows 컴퓨터 자체 (바탕화면, 재부팅)")
 
-        bar3 = FlowLayout(spacing=px(8))      # 실행기 자체와 그 설정·연결은 한 줄에
-        bar3.addWidget(launcher)
-        bar3.addWidget(pc_block)
-        bar3.addWidget(block(
+        set_block = block(
             "실행기 설정",
             button("컴퓨터별 클라우드 정하기", "primary", self._clouds,
                    "컴퓨터마다 LD 클라우드를 목록에서 골라요. 그 클라우드를 여는 실행기가 켜지면 자동으로 연결돼요"),
             button("여러 대 같은 설정", "", self._bulk_settings,
                    "체크한 컴퓨터들의 실행기 설정을 한 번에 똑같이 바꿔요 (열 클라우드는 제외)"),
-            icon="settings", tip="한 대씩 바꾸려면 표 오른쪽 [설정]"))
+            icon="settings", tip="한 대씩 바꾸려면 표 오른쪽 [설정]")
         manage = []
         if repo.me.can("can_link_agent"):
             manage.append(button("MAC 고정", "", self._fix_mac_checked,
@@ -926,8 +922,9 @@ class AgentsTab(QWidget):
         if repo.me.is_admin or (repo.me.can("can_link_agent") and repo.me.can("can_control_pc")):
             manage.append(button("실행기 초기화", "danger", self._reset_checked,
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
-        if manage:
-            bar3.addWidget(block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결"))
+        manage_block = block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결") if manage else None
+        self.cmd_grid = BlockGrid([sel_block, ld_block, login_block, amp_block, map_block, mem_block,
+                                   launcher, pc_block, set_block, manage_block], max_cols=3, spacing=px(8))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
@@ -955,15 +952,19 @@ class AgentsTab(QWidget):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("명령을 고르면 실행기가 보낸 진행 로그가 보여요.")
-        bottom = QWidget()
-        bl = QVBoxLayout(bottom)
-        bl.setContentsMargins(0, 8, 0, 0)
-        bl.addWidget(self.hist_title)
         hs = QSplitter(Qt.Horizontal)
         hs.addWidget(self.hist)
         hs.addWidget(self.log)
         hs.setSizes([600, 400])
-        bl.addWidget(hs, 1)
+        st0 = _sheet.settings()
+        self.hist_fold = Fold("최근 명령", hs, opened=st0.value("pc_hist_open", "1") == "1",
+                              head_widgets=[self.hist_title], on_toggle=self._hist_toggled,
+                              tip="고른 컴퓨터의 명령 기록과 진행 로그를 접거나 펴요. 접으면 위 현황판이 넓어져요")
+        bottom = QWidget()
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(0, 6, 0, 0)
+        bl.addWidget(self.hist_fold, 1)
+        self.bottom = bottom
 
         # 연결 대기 실행기 (관리자)
         self.pending_box = QWidget()
@@ -1031,11 +1032,12 @@ class AgentsTab(QWidget):
         split.addWidget(self.view)
         split.addWidget(bottom)
         split.setChildrenCollapsible(False)
+        self.split = split
         self.table.setMinimumHeight(px(260))
-        bottom.setMinimumHeight(px(180))
-        # 화면 전체가 스크롤되므로, 연결 대기 목록이 길어져도 위 표·명령 기록은 이 높이 아래로 줄어들지 않는다
+        self._hist_h = px(240)
+        # 화면 전체가 스크롤되므로, 위 표·현황판 + 명령 기록은 늘 창 높이만큼 (연결 대기 목록은 그 아래)
         split.setMinimumHeight(px(640))
-        split.setSizes([420, 220])
+        split.setSizes([600, self._hist_h])
 
         # 화면 전체를 아래로 스크롤 (표 위에서 휠 = 그 표 안에서만, 표 밖에서 휠 = 화면 전체)
         content = QWidget()
@@ -1078,15 +1080,26 @@ class AgentsTab(QWidget):
         lay.addWidget(page_header("PC 조종", "LD CLOUD 실행기에 명령을 보내고 상태를 봐요",
                                   [group(lt, self.view_switch, lb, spacing=px(8)), self.cols_group,
                                    button("새로고침", "", self.refresh)]))
-        lay.addWidget(hint)
-        lay.addWidget(muted("표 위에서 휠 = 그 표 안에서 이동, Ctrl+휠 = 표 크기, 휠 버튼 누른 채 끌기 = 이동 (표마다 따로 기억).  "
-                            "표 밖에서 휠 = 화면 전체를 위아래로"))
-        lay.addLayout(bar)
-        lay.addLayout(bar2)
-        lay.addLayout(bar3)
+        menu_body = QWidget()
+        mb = QVBoxLayout(menu_body)
+        mb.setContentsMargins(0, 0, 0, 0)
+        mb.setSpacing(px(8))
+        mb.addWidget(hint)
+        mb.addWidget(muted("표 위에서 휠 = 그 표 안에서 이동, Ctrl+휠 = 표 크기, 휠 버튼 누른 채 끌기 = 이동 (표마다 따로 기억).  "
+                           "표 밖에서 휠 = 화면 전체를 위아래로"))
+        mb.addWidget(self.cmd_grid)
+        self.fold_sel = muted("")      # 접었을 때도 몇 대 체크했는지 보이게
+        self.menu_fold = Fold("실행 메뉴", menu_body, opened=st.value("pc_menu_open", "1") == "1",
+                              head_widgets=[self.fold_sel], on_toggle=self._menu_toggled,
+                              tip="명령 버튼들을 접거나 펴요. 접으면 아래 현황판이 넓어져요")
+        self.fold_sel.setVisible(not self.menu_fold.opened)
+        lay.addWidget(self.menu_fold)
         lay.addWidget(split, 1)
         lay.addWidget(self.pending_box)
         self._set_view(board_on, save=False)
+        if not self.hist_fold.opened:
+            self._hist_toggled(False, save=False)
+        page.viewport().installEventFilter(self)   # 창 높이가 바뀌면 현황판 높이도 맞춤
 
 
         self.timer = QTimer(self)
@@ -1270,7 +1283,7 @@ class AgentsTab(QWidget):
             if pc.id == sel:
                 t.selectRow(r)
         t.blockSignals(False)
-        self.sel_label.setText(self._sel_text())
+        self._update_sel()
         self._render_board()
         self._render_pending()
         self._render_history()
@@ -1337,6 +1350,8 @@ class AgentsTab(QWidget):
 
     def restyle(self) -> None:
         refresh_block_icons(self)
+        self.cmd_grid.relayout(force=True)
+        QTimer.singleShot(0, self._fit_split)
         self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 40))
         # 글자가 잘리지 않게 내용에 맞추되, 긴 글(지금 상태, 계정, 결과)은 너무 넓어지지 않게 (전체는 툴팁)
         n = getattr(self, "n_slot_cols", 2)
@@ -1361,7 +1376,7 @@ class AgentsTab(QWidget):
 
     def _toggle(self, pc_id: int, on: bool) -> None:
         (self.checked.add if on else self.checked.discard)(pc_id)
-        self.sel_label.setText(self._sel_text())
+        self._update_sel()
         card = self.board.cards.get(pc_id)
         if card:
             card.set_checked(on)
@@ -1378,6 +1393,47 @@ class AgentsTab(QWidget):
         if save:
             _sheet.settings().setValue("pc_view", "board" if board else "table")
 
+    # ---------------------------------------------------------------- 접기 / 펼치기, 현황판 높이
+    def _menu_toggled(self, on: bool) -> None:
+        _sheet.settings().setValue("pc_menu_open", "1" if on else "0")
+        self.fold_sel.setVisible(not on)
+        self.fold_sel.setText(self._sel_text())
+        QTimer.singleShot(0, self._fit_split)
+
+    def _hist_toggled(self, on: bool, save: bool = True) -> None:
+        """최근 명령을 접으면 머리줄만 남기고, 나머지 높이는 모두 위 표·현황판에."""
+        if save:
+            _sheet.settings().setValue("pc_hist_open", "1" if on else "0")
+        b = self.bottom
+        head = self.hist_fold.head.sizeHint().height() + b.layout().contentsMargins().top()
+        if on:
+            b.setMinimumHeight(px(180))
+            b.setMaximumHeight(16777215)
+            total = sum(self.split.sizes())
+            self.split.setSizes([max(px(200), total - self._hist_h), self._hist_h])
+        else:
+            if self.split.sizes()[1] > head:
+                self._hist_h = self.split.sizes()[1]   # 다시 펼 때 그 높이로
+            b.setMinimumHeight(head)
+            b.setMaximumHeight(head)
+        QTimer.singleShot(0, self._fit_split)
+
+    def _fit_split(self) -> None:
+        """표·현황판 + 명령 기록이 창 높이를 꽉 채우게 (화면 위쪽 메뉴를 빼고 남는 높이 전부)."""
+        try:
+            vp = self.page_scroll.viewport().height()
+            top = self.split.mapTo(self.page_scroll.widget(), QPoint(0, 0)).y()
+        except RuntimeError:
+            return
+        want = max(px(640), vp - top - 20)      # 메뉴를 펼쳐 둬도 예전만큼(640)은 (그때는 화면 전체가 스크롤됨)
+        if self.split.minimumHeight() != want:
+            self.split.setMinimumHeight(want)
+
+    def eventFilter(self, obj, ev) -> bool:
+        if ev.type() == QEvent.Resize and obj is self.page_scroll.viewport():
+            QTimer.singleShot(0, self._fit_split)
+        return False
+
     def _set_cols(self, _i: int) -> None:
         n = self.cols_box.currentData() or 0
         _sheet.settings().setValue("pc_board_cols", n)
@@ -1386,7 +1442,7 @@ class AgentsTab(QWidget):
     def _card_check(self, pc_id: int, on: bool) -> None:
         """카드에서 체크 → 표의 체크칸도 같이."""
         (self.checked.add if on else self.checked.discard)(pc_id)
-        self.sel_label.setText(self._sel_text())
+        self._update_sel()
         for r, pc in enumerate(self.pcs):
             if pc.id == pc_id:
                 w = self.table.cellWidget(r, 0)
@@ -1428,9 +1484,14 @@ class AgentsTab(QWidget):
             self._render_history()
 
     # ---------------------------------------------------------------- 명령
+    def _update_sel(self) -> None:
+        self.sel_label.setText(self._sel_text())
+        if getattr(self, "fold_sel", None) is not None:
+            self.fold_sel.setText(self._sel_text())
+
     def _sel_text(self) -> str:
         n = len(getattr(self, "checked", ()))
-        return f"{n}대 체크함" if n else "체크 안 함 → 표에서 고른 1대"
+        return f"{n}대 체크함" if n else "체크 안 함 (고른 1대)"
 
     def _fill_amp_menu(self, kind: str, m: QMenu) -> None:
         m.clear()
