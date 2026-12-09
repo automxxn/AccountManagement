@@ -8,7 +8,7 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt
 from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ..models import COMMAND_STATUS, GAMES
@@ -305,6 +305,18 @@ class PcCard(QFrame):
             for w in (self.box, self.set_btn, self.state, self.now, self.line, self.last):
                 w.hide()
 
+    def set_faded(self, on: bool) -> None:
+        """시간표 화면: 접속할 시간이 아닌 카드는 통째로 흐리게 (비활성처럼)."""
+        if on == getattr(self, "_faded", False):
+            return
+        self._faded = on
+        if on:
+            eff = QGraphicsOpacityEffect(self)
+            eff.setOpacity(0.45)
+            self.setGraphicsEffect(eff)
+        else:
+            self.setGraphicsEffect(None)
+
     def set_sched(self, lines: list[tuple]) -> None:
         """오늘 시간표 줄 [(key, 글, 툴팁)]"""
         while len(self.sched_labels) < len(lines):
@@ -318,7 +330,7 @@ class PcCard(QFrame):
             key, text, tip = lines[i]
             lab.setText(text)
             lab.setToolTip(tip)
-            _color(lab, COLOR.get(key), bold=key in ("on", "late"))
+            _color(lab, COLOR.get(key), bold=key == "on")
             lab.show()
 
     def mousePressEvent(self, e) -> None:
@@ -566,13 +578,14 @@ class PcBoard(QScrollArea):
             lines = lines_of(pc) if lines_of else []
             card.set_sched(lines)
             if self.mode == "schedule":
-                # 시간표 화면: 밝은 카드 = 지금 접속 시간 (지연은 빨갛게), 나머지는 흐리게
+                # 시간표 화면: 시간표상 지금 접속할 시간이면 초록 카드, 아니면 어둡게
                 sk = card_key(lines)
-                dim = sk not in ("on", "late")
+                dim = sk != "on"
                 _repolish(card, off=dim, sched=sk)
+                card.set_faded(dim)
             else:
                 dim = key in ("off", "none")
-                _repolish(card, off=dim, sched="late" if card_key(lines) == "late" else "")
+                _repolish(card, off=dim)
 
             card.set_slot_count(len(pc.slots))
             accs = getattr(tab, "accs", {})

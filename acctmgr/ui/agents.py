@@ -1082,7 +1082,7 @@ class AgentsTab(QWidget):
         self.board.fixed_cols = want if self.cols_box.findData(want) > 0 else 0
         self.cols_box.currentIndexChanged.connect(self._set_cols)
         wheel_only_when_focused(self.cols_box)
-        self.cols_group = group("가로", self.cols_box, "칸")
+        self.cols_group = group("한 줄에", self.cols_box, "개씩")
         lay.addWidget(page_header("PC 조종", "LD CLOUD 실행기에 명령을 보내고 상태를 봐요",
                                   [group(lt, self.view_switch, lb, spacing=px(8)), self.cols_group,
                                    button("새로고침", "", self.refresh)]))
@@ -1158,7 +1158,7 @@ class AgentsTab(QWidget):
         """현황판 카드의 오늘 시간표 줄 (시간표가 있는 팀만)."""
         if self.sched_S is None:
             return []
-        return pc_lines(self.sched_S, self._sched_best, pc.no, self.agents.get(pc.id), self._sched_now)
+        return pc_lines(self.sched_S, self._sched_best, pc.no, self._sched_now)
 
     def _fetch_tick(self, pc_ids: list[int]):
         try:

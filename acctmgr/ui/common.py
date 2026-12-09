@@ -278,7 +278,8 @@ QLabel#pcNo {{ font-size: {p(18)}px; font-weight: bold; color: {c['accent_text']
 QFrame#pcCard {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 12px; }}
 QFrame#pcCard:hover {{ border-color: {c['faint']}; }}
 QFrame#pcCard[current="true"] {{ border-color: {c['accent_line']}; }}
-QFrame#pcCard[sched="late"] {{ border-color: {c['danger_line']}; background: {c['danger_soft']}; }}
+QFrame#pcCard[sched="on"] {{ border: 2px solid {c['success']}; }}
+QFrame#pcCard[off="true"] QLabel#cardName {{ color: {c['muted']}; }}
 QFrame#pcCard[checked="true"] {{ border-color: {c['accent']}; background: {c['accent_soft']}; }}
 QLabel#cardSched {{ font-size: {p(12)}px; }}
 QFrame#cardSlot {{ background: {c['surface2']}; border: 1px solid {c['line']}; border-radius: 8px; }}

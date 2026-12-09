@@ -29,7 +29,7 @@ from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard
-from .schedlines import best_sessions, pc_lines
+from .schedlines import best_sessions, card_key, pc_lines
 from .common import (
     FlowLayout, StatCard, T, block, button, group, muted, page_header, px, style_table, wheel_only_when_focused,
 )
@@ -371,10 +371,10 @@ class TodayView(QWidget):
 
 # ================================================================ PC 현황판
 class BoardView(QWidget):
-    """PC 현황판: 컴퓨터마다 카드 (자리 캐릭터 + 오늘 시간표 상태). PC 조종 현황판과 같은 카드, 여기서는 보기만.
-    지연 = 시간표상 접속 시간인데 그 컴퓨터 실행기가 꺼져 있거나 없음. 20초마다 실행기 상태를 다시 읽는다."""
+    """PC 현황판: 컴퓨터마다 카드 (자리 캐릭터 + 오늘 시간표). PC 조종 현황판과 같은 카드, 여기서는 보기만.
+    시간표상 지금 접속할 시간이면 초록 카드, 아니면 어둡게. 20초마다 다시 그린다 (실행기 상태는 아래 상세에만)."""
 
-    STATUS = [None, "on", "late", "wait", "done"]
+    STATUS = [None, "on", "off"]
 
     def __init__(self, tab: ScheduleTab):
         super().__init__()
@@ -402,7 +402,7 @@ class BoardView(QWidget):
         self.grp.addItems(["A·B군", "A군", "B군"])
         self.grp.currentIndexChanged.connect(self.refresh)
         wheel_only_when_focused(self.grp)
-        stat_bar, self.status_group = chip_bar(["전체", "접속중", "지연", "대기", "종료"], self.refresh)
+        stat_bar, self.status_group = chip_bar(["전체", "접속할 시간", "접속할 시간 아님"], self.refresh)
         self.cols = QComboBox()
         self.cols.addItem("자동", 0)
         for n in range(2, 11):
@@ -414,9 +414,10 @@ class BoardView(QWidget):
         self.cols.setCurrentIndex(max(0, self.cols.findData(want)))
         self.cols.currentIndexChanged.connect(self._set_cols)
         wheel_only_when_focused(self.cols)
+        self.cols.setToolTip("현황판 한 줄에 카드를 몇 개씩 놓을지 (자동 = 창 폭에 맞춰). 이 PC에 기억해요")
+        row.addWidget(group("한 줄에", self.cols, "개씩"))
         row.addWidget(group("군", self.grp))
         row.addWidget(stat_bar)
-        row.addWidget(group("가로", self.cols, "칸"))
         lay.addWidget(top)
         self.legend = QLabel()
         self.legend.setTextFormat(Qt.RichText)
@@ -438,7 +439,7 @@ class BoardView(QWidget):
     # ----- 데이터
     @staticmethod
     def fetch_live(repo) -> tuple:
-        """실행기 상태 + 바뀐 캐릭터 이미지 (뒤에서). 실행기를 못 읽으면 None (그때는 지연을 따지지 않음)."""
+        """실행기 상태 + 바뀐 캐릭터 이미지 (뒤에서). 실행기를 못 읽으면 None (아래 상세에 실행기 상태를 안 씀)."""
         try:
             agents = repo.list_agents()
         except (AttributeError, RepoError):
@@ -479,8 +480,7 @@ class BoardView(QWidget):
 
     # ----- PcBoard가 부르는 것
     def sched_lines(self, pc) -> list[tuple]:
-        return pc_lines(self.tab.S, self.best, pc.no, self.agents.get(pc.id), self.now_ms, self.groups,
-                        self.agents_known)
+        return pc_lines(self.tab.S, self.best, pc.no, self.now_ms, self.groups)
 
     def _card_check(self, _pc_id, _on) -> None:
         pass
@@ -509,26 +509,23 @@ class BoardView(QWidget):
         self.best = best_sessions(S, self.now_ms)
         self.groups = [("A", "B"), ("A",), ("B",)][max(0, self.grp.currentIndex())]
         want = self.STATUS[max(0, self.status_group.checkedId())]
-        counts = {k: 0 for k in ("on", "late", "wait", "done", "excluded")}
+        counts = {"on": 0, "off": 0, "excluded": 0}     # 컴퓨터(카드) 수
         shown = []
         for pc in sorted(self.pcs, key=lambda p: p.no):
             lines = self.sched_lines(pc)
-            for k, _t, _tip in lines:
-                if k in counts:
-                    counts[k] += 1
-            if self.groups != ("A", "B") and not any(k in ("on", "late", "wait", "done", "none") for k, _t, _tip in lines):
+            ck = card_key(lines)
+            if self.groups != ("A", "B") and ck in ("excluded", ""):
                 continue      # A군·B군만 볼 때 그 군이 없는 컴퓨터는 뺌
-            if want is None or any(k == want for k, _t, _tip in lines):
+            kind = "on" if ck == "on" else "excluded" if ck == "excluded" else "off"
+            counts[kind] += 1
+            if want is None or want == kind or (want == "off" and kind == "excluded"):
                 shown.append(pc)
         self.board.render(shown)
         dot = lambda key, sym, text, k: f"<span style='color:{T(key)}'>{sym}</span> {text} <b>{counts[k]}</b>"
         self.legend.setText("&nbsp;&nbsp;&nbsp;".join([
-            dot("success", "●", "접속중", "on"), dot("danger", "●", "지연", "late"),
-            dot("ink2", "○", "대기", "wait"), dot("faint", "·", "종료", "done"), dot("faint", "·", "시간표 제외", "excluded"),
+            dot("success", "●", "접속할 시간", "on"), dot("muted", "○", "아님", "off"), dot("faint", "·", "시간표 제외", "excluded"),
         ]) + f"&nbsp;&nbsp;&nbsp;<span style='color:{T('muted')}'>· 지금 {hm_of(self.now_ms)} (한국 시간) · "
-            + ("지연 = 접속 시간인데 그 컴퓨터 실행기가 꺼져 있음" if self.agents_known
-               else "실행기 상태를 볼 수 없어서 지연은 따지지 않아요")
-            + " · 밝은 카드 = 지금 접속 시간</span>")
+            "초록 카드 = 내 시간표상 지금 접속할 시간, 어두운 카드 = 아님 (○ 시각은 다음 접속)</span>")
         self._show_detail()
 
     def _show_detail(self) -> None:
@@ -548,11 +545,9 @@ class BoardView(QWidget):
             if not rows and g == "B" and not S.sched_list(pc.no, g):
                 continue
             ss = []
-            ag = self.agents.get(pc.id)
-            off = self.agents_known and (ag is None or not ag.online)
             for r in rows:
                 s, e = r["start"], r["end"]
-                st = "🔴 지연 (실행기 꺼짐)" if r["status"] == "on" and off else STATUS_TEXT[r["status"]]
+                st = {"on": "🟢 접속할 시간", "wait": "대기", "done": "끝남"}[r["status"]]
                 ss.append(("전일 " if r["carry"] else "") + f"{hm_of(s)} ~ " + ("익일 " if E.fmt_date(e) > today else "")
                           + f"{hm_of(e)} ({dur_text(e - s)}) {st}"
                           + (f" 🤝 {esc(r['party'])}" if r["party"] else ""))
