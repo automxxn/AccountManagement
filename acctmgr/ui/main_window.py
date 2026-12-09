@@ -23,6 +23,7 @@ from .common import (
 from ..defaults import built_in
 from .connect import ConnectionDialog, clear_auto_login, settings
 from .update_ui import manual_check
+from .schedule_tab import ScheduleTab
 from .teams import TeamsTab
 from .workers import WorkersTab
 from .sheet import SheetNav, rebuild_columns
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
         self.work = WorkplaceTab(repo)
         self.accounts = AccountsTab(repo)
         self.history = HistoryTab(repo)
+        self.schedule = ScheduleTab(repo)   # 시간표: 팀 사람 모두 보기, 바꾸기는 관리자
         self.workers_tab = WorkersTab(repo) if (self.cloud and me.is_admin) else None
         self.teams_tab = TeamsTab(repo) if (self.cloud and me.is_super) else None
         # PC 조종: LD CLOUD 실행기에 명령 보내기 (관리자, 또는 'PC 조종' 권한을 받은 사람)
@@ -113,6 +115,7 @@ class MainWindow(QMainWindow):
             self.pages.append(("계정", self.accounts))
         if self.agents_tab:
             self.pages.append(("PC 조종", self.agents_tab))
+        self.pages.append(("시간표", self.schedule))
         self.pages.append(("변경 기록", self.history))
         if self.workers_tab:
             self.pages.append(("근무자 관리", self.workers_tab))
@@ -125,6 +128,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(w)
         self.work.changed.connect(self._after_change)
         self.accounts.changed.connect(self._after_change)
+        self.schedule.changed.connect(self._after_change)
         self.accounts.games_changed_signal.connect(self._games_changed)
 
         central = QWidget()

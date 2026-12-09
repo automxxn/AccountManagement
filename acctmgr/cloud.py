@@ -626,6 +626,29 @@ class CloudRepository:
     def save_games(self, games: list[str]) -> None:
         self._rpc("set_games", {"p_team": self.team_id, "p": games})
 
+    # ------------------------------------------------------------------ 시간표 (팀마다 한 줄, 서버 SQL의 '시간표' 부분)
+    def load_schedule(self) -> dict:
+        empty = {"sched": {}, "use_check": {}, "settings": {}, "parties": [], "runs": [], "backups": [], "updated_at": ""}
+        if self.team_id is None:
+            return empty
+        rows = self._get("team_schedules", {"select": "sched,use_check,settings,parties,runs,updated_at",
+                                            "team_id": f"eq.{self.team_id}"})
+        out = dict(empty)
+        if rows:
+            out.update({k: v for k, v in rows[0].items() if v is not None})
+        out["backups"] = self._get("team_schedule_backups", {"select": "id,made_at,note", "team_id": f"eq.{self.team_id}",
+                                                             "order": "id.desc"})
+        return out
+
+    def save_schedule(self, sched: dict, note: str, run: dict | None = None) -> None:
+        self._rpc("schedule_save", {"p_team": self.team_id, "p_sched": sched, "p_note": note or "", "p_run": run})
+
+    def undo_schedule(self) -> str:
+        return self._rpc("schedule_undo", {"p_team": self.team_id}) or ""
+
+    def set_schedule_part(self, field: str, value, note: str = "") -> None:
+        self._rpc("schedule_set", {"p_team": self.team_id, "p_field": field, "p": value, "p_note": note or ""})
+
     def last_change(self) -> int:
         if self.team_id is None:
             return 0

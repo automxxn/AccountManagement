@@ -17,6 +17,7 @@ WRITES = {
     "move", "save_profile", "save_games", "bulk_import", "link_agent", "forget_agent", "send_command",
     "set_agent_settings", "set_agent_team", "swap_pc_numbers", "swap_slots", "set_slot_game", "set_char_image", "create_team", "rename_team", "delete_team",
     "new_join_code", "create_team_key", "change_team_key", "set_pc_mac", "request_agent_restart",
+    "save_schedule", "undo_schedule", "set_schedule_part",
 }
 
 

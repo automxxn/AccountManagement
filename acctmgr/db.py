@@ -528,6 +528,66 @@ class Repository:
     def last_change(self) -> int:
         return self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM audit_log").fetchone()[0]
 
+    # ------------------------------------------------------------------ 시간표 (이 PC에 저장: app_settings에 JSON)
+    SCHEDULE_FIELDS = ("use_check", "settings", "parties")
+
+    def _setting_json(self, key: str, dflt):
+        r = self.conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else dflt
+
+    def _put_json(self, key: str, v) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)",
+                          (key, json.dumps(v, ensure_ascii=False)))
+
+    def load_schedule(self) -> dict:
+        """{'sched','use_check','settings','parties','runs','backups':[{id,made_at,note}],'updated_at'}"""
+        s = self._setting_json("schedule", {})
+        backs = self._setting_json("schedule_backups", [])
+        return {"sched": s.get("sched") or {}, "use_check": s.get("use_check") or {}, "settings": s.get("settings") or {},
+                "parties": s.get("parties") or [], "runs": s.get("runs") or [], "updated_at": s.get("updated_at") or "",
+                "backups": [{k: b[k] for k in ("id", "made_at", "note")} for b in reversed(backs)]}
+
+    def save_schedule(self, sched: dict, note: str, run: dict | None = None) -> None:
+        with self.conn:
+            s = self._setting_json("schedule", {})
+            backs = self._setting_json("schedule_backups", [])
+            if "sched" in s:
+                nid = (backs[-1]["id"] + 1) if backs else 1
+                backs = (backs + [{"id": nid, "made_at": _now(), "note": note or "", "sched": s["sched"]}])[-3:]
+                self._put_json("schedule_backups", backs)
+            s["sched"] = sched
+            if run:
+                s["runs"] = ([run] + (s.get("runs") or []))[:20]
+            s["updated_at"] = _now()
+            self._put_json("schedule", s)
+            self._log("시간표 짜기", note or "")
+
+    def undo_schedule(self) -> str:
+        with self.conn:
+            s = self._setting_json("schedule", {})
+            backs = self._setting_json("schedule_backups", [])
+            if not backs:
+                raise RepoError("되돌릴 백업이 없어요.")
+            b = backs.pop()
+            s["sched"] = b["sched"]
+            s["runs"] = ([{"kind": "undo", "at": _now()[:16], "by": self.actor, "note": "되돌리기: " + b["note"]}]
+                         + (s.get("runs") or []))[:20]
+            s["updated_at"] = _now()
+            self._put_json("schedule", s)
+            self._put_json("schedule_backups", backs)
+            self._log("시간표 되돌리기", b["note"])
+            return b["note"]
+
+    def set_schedule_part(self, field: str, value, note: str = "") -> None:
+        if field not in self.SCHEDULE_FIELDS:
+            raise RepoError("알 수 없는 항목이에요.")
+        with self.conn:
+            s = self._setting_json("schedule", {})
+            s[field] = value
+            s["updated_at"] = _now()
+            self._put_json("schedule", s)
+            self._log({"parties": "파티 변경", "settings": "시간표 기준 변경"}.get(field, "시간표 사용 체크 변경"), note)
+
     def list_workers(self) -> list[Profile]:
         return []
 
