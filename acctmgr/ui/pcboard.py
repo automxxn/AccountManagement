@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 from ..models import COMMAND_STATUS, GAMES
 from .charimg import image_menu, images
 from .common import T, button, game_colors, px
+from .schedlines import COLOR, card_key
 
 CARD_W = 200   # 가로 '자동'일 때 카드 하나의 대략 폭 (화면 배율 반영 전)
 SLOT_IMG = 44  # 자리 이미지 한 변 (화면 배율 반영 전)
@@ -287,19 +288,44 @@ class PcCard(QFrame):
         self.tiles: list[SlotTile] = []
         v.addLayout(self.slot_box)
 
+        self.sched_box = QVBoxLayout()      # 오늘 시간표: 군마다 한 줄 (A ● 접속중 04:38~15:37)
+        self.sched_box.setSpacing(px(1))
+        self.sched_labels: list[ElidedLabel] = []
+        v.addLayout(self.sched_box)
+
         self.now = ElidedLabel("", "cardSmall")
         v.addWidget(self.now)
-        line = QFrame()
-        line.setObjectName("cardLine")
-        line.setFixedHeight(1)
-        v.addWidget(line)
+        self.line = QFrame()
+        self.line.setObjectName("cardLine")
+        self.line.setFixedHeight(1)
+        v.addWidget(self.line)
         self.last = ElidedLabel("", "cardSmall")   # 마지막 명령 · 상태 · 결과 (전체는 툴팁)
         v.addWidget(self.last)
+        if board.mode == "schedule":       # 시간표 화면: 명령 보내기와 관련된 것은 빼고 보기만
+            for w in (self.box, self.set_btn, self.state, self.now, self.line, self.last):
+                w.hide()
+
+    def set_sched(self, lines: list[tuple]) -> None:
+        """오늘 시간표 줄 [(key, 글, 툴팁)]"""
+        while len(self.sched_labels) < len(lines):
+            lab = ElidedLabel("", "cardSched")
+            self.sched_labels.append(lab)
+            self.sched_box.addWidget(lab)
+        for i, lab in enumerate(self.sched_labels):
+            if i >= len(lines):
+                lab.hide()
+                continue
+            key, text, tip = lines[i]
+            lab.setText(text)
+            lab.setToolTip(tip)
+            _color(lab, COLOR.get(key), bold=key in ("on", "late"))
+            lab.show()
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.LeftButton:
             self.board.on_pick(self.pc_id)
-            self.box.toggle()
+            if self.board.mode != "schedule":
+                self.box.toggle()
             e.accept()
             return
         super().mousePressEvent(e)
@@ -393,9 +419,10 @@ class _BoardNav(QObject):
 class PcBoard(QScrollArea):
     """카드들을 가로 N칸으로 깔아 둔다 (N = '자동'이면 창 폭에 맞춰)."""
 
-    def __init__(self, tab):
+    def __init__(self, tab, mode: str = "control"):
         super().__init__()
         self.tab = tab
+        self.mode = mode          # control = PC 조종 (체크·설정·명령 기록), schedule = 시간표 화면 (보기만)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         host = QWidget()
@@ -477,7 +504,7 @@ class PcBoard(QScrollArea):
         else:
             what = f"{slot}자리 · {game} 대표 캐릭터 · {ch.nickname or acc.login_id}"
         m = image_menu(self, self.tab.repo, ch.id if acc is not None and ch is not None else None, what,
-                       lambda: self.render())
+                       lambda: getattr(self.tab, "_render_board", self.render)())
         m.popup(QCursor.pos())
 
     def on_settings(self, pc_id: int) -> None:
@@ -491,13 +518,15 @@ class PcBoard(QScrollArea):
             card.set_current(pid == pc_id)
 
     # ------------------------------------------------------------ 내용
-    def render(self) -> dict:
-        """카드 내용을 지금 상태로. 켜짐/작업 중/꺼짐/없음 개수를 돌려준다."""
+    def render(self, pcs=None) -> dict:
+        """카드 내용을 지금 상태로. 켜짐/작업 중/꺼짐/없음 개수를 돌려준다. pcs = 보일 컴퓨터만 (거르기)"""
         tab = self.tab
-        self.set_pcs([p.id for p in tab.pcs])
+        pcs = tab.pcs if pcs is None else pcs
+        self.set_pcs([p.id for p in pcs])
         counts = {"on": 0, "busy": 0, "off": 0, "none": 0}
         mine = getattr(tab.repo, "team_id", None)
-        for pc in tab.pcs:
+        lines_of = getattr(tab, "sched_lines", None)
+        for pc in pcs:
             card = self.cards[pc.id]
             card.no.setText(f"{pc.no:02d}" if isinstance(pc.no, int) else str(pc.no))
             card.name.setText(pc.name)
@@ -534,13 +563,21 @@ class PcBoard(QScrollArea):
             card.state.setText(text)
             card.state.setToolTip(tip)
             _color(card.state, color, bold=True)
-            _repolish(card, off=(key in ("off", "none")))
+            lines = lines_of(pc) if lines_of else []
+            card.set_sched(lines)
+            if self.mode == "schedule":
+                # 시간표 화면: 밝은 카드 = 지금 접속 시간 (지연은 빨갛게), 나머지는 흐리게
+                sk = card_key(lines)
+                dim = sk not in ("on", "late")
+                _repolish(card, off=dim, sched=sk)
+            else:
+                dim = key in ("off", "none")
+                _repolish(card, off=dim, sched="late" if card_key(lines) == "late" else "")
 
             card.set_slot_count(len(pc.slots))
             accs = getattr(tab, "accs", {})
             size = px(SLOT_IMG)
             can = tab.repo.me.can("can_edit_account")
-            dim = key in ("off", "none")
             for i, tile in enumerate(card.tiles, start=1):
                 aid, acc, game, ch = slot_view(pc, i, accs)
                 tag = "A" if i == 1 else "B" if i == 2 else str(i)

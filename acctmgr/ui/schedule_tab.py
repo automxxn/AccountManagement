@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import random
 import secrets
 from datetime import datetime, timedelta
@@ -24,7 +25,11 @@ from PySide6.QtWidgets import (
 from .. import logsetup
 from .. import schedule as E
 from ..db import RepoError
+from . import sheet as _sheet
 from .bg import bg, reload_async
+from .charimg import images
+from .pcboard import PcBoard
+from .schedlines import best_sessions, pc_lines
 from .common import (
     FlowLayout, StatCard, T, block, button, group, muted, page_header, px, style_table, wheel_only_when_focused,
 )
@@ -162,7 +167,7 @@ class ScheduleTab(QWidget):
         lay.setContentsMargins(28, 24, 28, 20)
         lay.setSpacing(12)
         lay.addWidget(page_header("시간표", "고정 시간표에 파티를 맞춘 오늘 일정과 시간표 짜기 (시각은 모두 한국 시간)"))
-        bar, self.view_group = chip_bar(["오늘 일정", "파티", "시간표 짜기"], self._switch)
+        bar, self.view_group = chip_bar(["오늘 일정", "PC 현황판", "파티", "시간표 짜기"], self._switch)
         lay.addWidget(bar)
         self.empty_hint = QLabel("아직 이 팀 시간표가 없어요. 관리자가 시간표를 넣으면 여기에 보여요.")
         self.empty_hint.setObjectName("hintBox")
@@ -171,9 +176,11 @@ class ScheduleTab(QWidget):
         lay.addWidget(self.empty_hint)
         self.stack = QStackedWidget()
         self.today = TodayView(self)
+        self.board = BoardView(self)
         self.party = PartyView(self)
         self.gen = GenView(self)
-        for v in (self.today, self.party, self.gen):
+        self.views = (self.today, self.board, self.party, self.gen)
+        for v in self.views:
             self.stack.addWidget(v)
         lay.addWidget(self.stack, 1)
 
@@ -183,23 +190,31 @@ class ScheduleTab(QWidget):
         return bool(self.repo.me.is_admin)
 
     def fetch(self):
-        return self.repo.load_schedule(), {p.no: p.name for p in self.repo.list_pcs()}
+        pcs = self.repo.list_pcs()
+        try:
+            accs = {a.id: a for a in self.repo.list_accounts()}
+        except RepoError as e:
+            logsetup.log.warning("시간표 현황판: 계정 읽기 실패: %s", e)
+            accs = {}
+        return (self.repo.load_schedule(), {p.no: p.name for p in pcs}, pcs, accs) + BoardView.fetch_live(self.repo)
 
     def refresh(self) -> None:
         self.show_data(self.fetch())
 
     def show_data(self, data) -> None:
-        self.data, self.pcs = data
+        self.data, self.pcs = data[:2]
         d = self.data
         self.S = E.Schedule(d.get("sched") or {}, d.get("use_check") or {}, d.get("parties") or [], d.get("settings") or {},
                             seed_nums=[str(n) for n in self.pcs])
         self.empty_hint.setVisible(not (d.get("sched") or {}))
-        for v in (self.today, self.party, self.gen):
+        if len(data) > 2:
+            self.board.set_data(*data[2:])
+        for v in self.views:
             v.refresh()
 
     def restyle(self) -> None:
         if self.S is not None:
-            for v in (self.today, self.party, self.gen):
+            for v in self.views:
                 v.refresh()
 
     def _switch(self) -> None:
@@ -352,6 +367,206 @@ class TodayView(QWidget):
                     it.setForeground(QColor(muted_c))
                 t.setItem(i, c, it)
         t.resizeColumnsToContents()
+
+
+# ================================================================ PC 현황판
+class BoardView(QWidget):
+    """PC 현황판: 컴퓨터마다 카드 (자리 캐릭터 + 오늘 시간표 상태). PC 조종 현황판과 같은 카드, 여기서는 보기만.
+    지연 = 시간표상 접속 시간인데 그 컴퓨터 실행기가 꺼져 있거나 없음. 20초마다 실행기 상태를 다시 읽는다."""
+
+    STATUS = [None, "on", "late", "wait", "done"]
+
+    def __init__(self, tab: ScheduleTab):
+        super().__init__()
+        self.tab = tab
+        self.repo = tab.repo
+        # PcBoard가 읽는 것 (PC 조종 탭과 같은 이름)
+        self.pcs: list = []
+        self.accs: dict = {}
+        self.agents: dict = {}
+        self.agents_known = False
+        self.commands: dict = {}
+        self.checked: set = set()
+        self.current_pc = None
+        self.best: dict = {}
+        self.now_ms = 0
+        self.groups = ("A", "B")
+        self._ticking = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        top = QWidget()
+        row = FlowLayout(top, spacing=8)
+        self.grp = QComboBox()
+        self.grp.addItems(["A·B군", "A군", "B군"])
+        self.grp.currentIndexChanged.connect(self.refresh)
+        wheel_only_when_focused(self.grp)
+        stat_bar, self.status_group = chip_bar(["전체", "접속중", "지연", "대기", "종료"], self.refresh)
+        self.cols = QComboBox()
+        self.cols.addItem("자동", 0)
+        for n in range(2, 11):
+            self.cols.addItem(str(n), n)
+        try:
+            want = int(_sheet.settings().value("sched_board_cols", 0) or 0)
+        except (TypeError, ValueError):
+            want = 0
+        self.cols.setCurrentIndex(max(0, self.cols.findData(want)))
+        self.cols.currentIndexChanged.connect(self._set_cols)
+        wheel_only_when_focused(self.cols)
+        row.addWidget(group("군", self.grp))
+        row.addWidget(stat_bar)
+        row.addWidget(group("가로", self.cols, "칸"))
+        lay.addWidget(top)
+        self.legend = QLabel()
+        self.legend.setTextFormat(Qt.RichText)
+        self.legend.setWordWrap(True)
+        lay.addWidget(self.legend)
+        self.board = PcBoard(self, mode="schedule")
+        self.board.fixed_cols = self.cols.currentData() or 0
+        lay.addWidget(self.board, 1)
+        self.detail = QLabel("카드를 누르면 그 컴퓨터의 오늘 일정과 자리 계정이 여기에 보여요.")
+        self.detail.setObjectName("hintBox")
+        self.detail.setWordWrap(True)
+        self.detail.setTextFormat(Qt.RichText)
+        self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.detail)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(20000)
+
+    # ----- 데이터
+    @staticmethod
+    def fetch_live(repo) -> tuple:
+        """실행기 상태 + 바뀐 캐릭터 이미지 (뒤에서). 실행기를 못 읽으면 None (그때는 지연을 따지지 않음)."""
+        try:
+            agents = repo.list_agents()
+        except (AttributeError, RepoError):
+            agents = None
+        try:
+            imgs = images().fetch(repo)
+        except RepoError as e:
+            logsetup.log.warning("캐릭터 이미지 읽기 실패: %s", e)
+            imgs = None
+        return agents, imgs
+
+    def set_data(self, pcs, accs, agents, imgs) -> None:
+        self.pcs = list(pcs)
+        self.accs = accs
+        self._set_live(agents, imgs)
+
+    def _set_live(self, agents, imgs) -> None:
+        if imgs is not None:
+            images().apply(imgs)
+        self.agents_known = agents is not None
+        mine = {p.id for p in self.pcs}
+        self.agents = {a.pc_id: a for a in (agents or []) if a.pc_id in mine}
+
+    def _tick(self) -> None:
+        if not self.isVisible() or self.tab.S is None or self._ticking:
+            return
+        self._ticking = True
+
+        def ok(res) -> None:
+            self._ticking = False
+            self._set_live(*res)
+            self.refresh()
+
+        def fail(_e) -> None:
+            self._ticking = False
+            self.refresh()
+        bg().run(self.repo, lambda: BoardView.fetch_live(self.repo), ok, fail)
+
+    # ----- PcBoard가 부르는 것
+    def sched_lines(self, pc) -> list[tuple]:
+        return pc_lines(self.tab.S, self.best, pc.no, self.agents.get(pc.id), self.now_ms, self.groups,
+                        self.agents_known)
+
+    def _card_check(self, _pc_id, _on) -> None:
+        pass
+
+    def _settings(self, _pc) -> None:
+        pass
+
+    def _card_pick(self, pc_id: int) -> None:
+        self.current_pc = pc_id
+        self._show_detail()
+
+    def _render_board(self) -> None:
+        self.refresh()
+
+    # ----- 그리기
+    def _set_cols(self, _i: int) -> None:
+        n = self.cols.currentData() or 0
+        _sheet.settings().setValue("sched_board_cols", n)
+        self.board.set_fixed_cols(n)
+
+    def refresh(self) -> None:
+        S = self.tab.S
+        if S is None:
+            return
+        self.now_ms = E.kst_now_ms()
+        self.best = best_sessions(S, self.now_ms)
+        self.groups = [("A", "B"), ("A",), ("B",)][max(0, self.grp.currentIndex())]
+        want = self.STATUS[max(0, self.status_group.checkedId())]
+        counts = {k: 0 for k in ("on", "late", "wait", "done", "excluded")}
+        shown = []
+        for pc in sorted(self.pcs, key=lambda p: p.no):
+            lines = self.sched_lines(pc)
+            for k, _t, _tip in lines:
+                if k in counts:
+                    counts[k] += 1
+            if self.groups != ("A", "B") and not any(k in ("on", "late", "wait", "done", "none") for k, _t, _tip in lines):
+                continue      # A군·B군만 볼 때 그 군이 없는 컴퓨터는 뺌
+            if want is None or any(k == want for k, _t, _tip in lines):
+                shown.append(pc)
+        self.board.render(shown)
+        dot = lambda key, sym, text, k: f"<span style='color:{T(key)}'>{sym}</span> {text} <b>{counts[k]}</b>"
+        self.legend.setText("&nbsp;&nbsp;&nbsp;".join([
+            dot("success", "●", "접속중", "on"), dot("danger", "●", "지연", "late"),
+            dot("ink2", "○", "대기", "wait"), dot("faint", "·", "종료", "done"), dot("faint", "·", "시간표 제외", "excluded"),
+        ]) + f"&nbsp;&nbsp;&nbsp;<span style='color:{T('muted')}'>· 지금 {hm_of(self.now_ms)} (한국 시간) · "
+            + ("지연 = 접속 시간인데 그 컴퓨터 실행기가 꺼져 있음" if self.agents_known
+               else "실행기 상태를 볼 수 없어서 지연은 따지지 않아요")
+            + " · 밝은 카드 = 지금 접속 시간</span>")
+        self._show_detail()
+
+    def _show_detail(self) -> None:
+        pc = next((p for p in self.pcs if p.id == self.current_pc), None)
+        S = self.tab.S
+        if pc is None or S is None:
+            return
+        today = E.fmt_date(self.now_ms)
+        esc = html.escape
+        parts = [f"<b>{pc.no}. {esc(pc.name)}</b>"]
+        for g in ("A", "B"):
+            if not S.is_used(pc.no, g):
+                if g == "A":
+                    parts.append(f"{g}군: {EXCLUDED}")
+                continue
+            rows = [r for r in S.today(today, self.now_ms, (g,)) if int(r["acct"]) == pc.no]
+            if not rows and g == "B" and not S.sched_list(pc.no, g):
+                continue
+            ss = []
+            ag = self.agents.get(pc.id)
+            off = self.agents_known and (ag is None or not ag.online)
+            for r in rows:
+                s, e = r["start"], r["end"]
+                st = "🔴 지연 (실행기 꺼짐)" if r["status"] == "on" and off else STATUS_TEXT[r["status"]]
+                ss.append(("전일 " if r["carry"] else "") + f"{hm_of(s)} ~ " + ("익일 " if E.fmt_date(e) > today else "")
+                          + f"{hm_of(e)} ({dur_text(e - s)}) {st}"
+                          + (f" 🤝 {esc(r['party'])}" if r["party"] else ""))
+            parts.append(f"{g}군 오늘: " + (" / ".join(ss) if ss else "일정 없음"))
+        names = []
+        for i, aid in enumerate(pc.slots, start=1):
+            acc = self.accs.get(aid) if aid else None
+            tag = "A" if i == 1 else "B" if i == 2 else f"{i}자리"
+            names.append(f"{tag}: " + (esc(f"[{acc.provider}] {acc.login_id}") if acc else ("비어 있음" if not aid else "볼 수 없는 계정")))
+        parts.append("자리 계정 — " + ", ".join(names))
+        ag = self.agents.get(pc.id)
+        if self.agents_known:
+            parts.append("실행기: " + ("없음" if ag is None else "켜짐" if ag.online else "꺼짐"))
+        self.detail.setText("<br>".join(parts))
 
 
 # ================================================================ 파티

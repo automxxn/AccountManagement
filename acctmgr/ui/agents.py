@@ -30,6 +30,8 @@ from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard
+from .schedlines import best_sessions, pc_lines
+from .. import schedule as E
 from .sheet import SheetNav
 from .wallpaper import WallpaperDialog, wallpaper_arg
 
@@ -849,6 +851,9 @@ class AgentsTab(QWidget):
         self._why: dict[str, str] = {}
         self._pending_key = None
         self.displaced: dict[str, int] = {}         # 새 실행기로 바꾸면서 밀려난 실행기 → 밀려난 컴퓨터 id
+        self.sched_S = None                         # 팀 시간표 (현황판 카드에 오늘 시간표 한 줄)
+        self._sched_best: dict = {}
+        self._sched_now = 0
 
         hint = QLabel("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
                       "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [다른 자리] = 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
@@ -1132,13 +1137,28 @@ class AgentsTab(QWidget):
             self.repo.sync_pc_creds()
         except RepoError:
             pass
-        return pcs, names, self._fetch_tick([p.id for p in pcs]), {a.id: a for a in accs}
+        try:
+            sched = self.repo.load_schedule()   # 현황판 카드의 '오늘 시간표' 줄
+        except (AttributeError, RepoError) as e:
+            logsetup.log.warning("PC 조종: 시간표 읽기 실패: %s", e)
+            sched = None
+        return pcs, names, self._fetch_tick([p.id for p in pcs]), {a.id: a for a in accs}, sched
 
     def show_data(self, data) -> None:
         self.pcs, self.acc_names, tick = data[:3]
         if len(data) > 3:
             self.accs = data[3]    # 현황판 자리 칸 (대표 캐릭터, 용도, 정지)
+        if len(data) > 4:
+            d = data[4] or {}
+            self.sched_S = E.Schedule(d.get("sched") or {}, d.get("use_check") or {}, d.get("parties") or [],
+                                      d.get("settings") or {}, seed_nums=[str(p.no) for p in self.pcs]) if d.get("sched") else None
         self._show_tick(tick)
+
+    def sched_lines(self, pc) -> list[tuple]:
+        """현황판 카드의 오늘 시간표 줄 (시간표가 있는 팀만)."""
+        if self.sched_S is None:
+            return []
+        return pc_lines(self.sched_S, self._sched_best, pc.no, self.agents.get(pc.id), self._sched_now)
 
     def _fetch_tick(self, pc_ids: list[int]):
         try:
@@ -1466,6 +1486,8 @@ class AgentsTab(QWidget):
         self._render_history()
 
     def _render_board(self) -> None:
+        self._sched_now = E.kst_now_ms()
+        self._sched_best = best_sessions(self.sched_S, self._sched_now)
         n = self.board.render()
         dot = lambda key, sym, text, k: (f"<span style='color:{T(key)}'>{sym}</span> {text} <b>{n[k]}</b>")
         self.legend.setText("&nbsp;&nbsp;&nbsp;".join([
