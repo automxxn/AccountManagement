@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QMenu,
+    QMenu, QApplication, QFrame,
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLineEdit,
     QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
@@ -440,7 +440,10 @@ class AgentSettingsDialog(QDialog):
                 form.addRow(f"  {g} AMP", grow)
         self.cmd_msg = muted("")
 
-        lay = QVBoxLayout(self)
+        # 항목이 많아 화면보다 길어질 수 있어서: 내용은 스크롤, [저장]/[취소] 줄은 늘 아래에 보이게
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, px(8), 0)
         if not bulk:
             lay.addWidget(self._slot_box())
         if bulk:
@@ -478,6 +481,13 @@ class AgentSettingsDialog(QDialog):
                 lay.addWidget(muted("추천: " + why))
         lay.addWidget(self.cmd_msg)
         lay.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        outer = QVBoxLayout(self)
+        outer.addWidget(scroll, 1)
         row = QHBoxLayout()
         if agent is not None and repo.me.can("can_link_agent") and not bulk:
             row.addWidget(button("연결 끊기", "danger", self._unlink, "이 실행기를 이 컴퓨터에서 떼어내요"))
@@ -488,7 +498,14 @@ class AgentSettingsDialog(QDialog):
         box.accepted.connect(self._save)
         box.rejected.connect(self.reject)
         row.addWidget(box)
-        lay.addLayout(row)
+        outer.addLayout(row)
+        # 처음 크기: 내용이 다 보이게 하되 화면(작업 표시줄 뺀 높이)을 넘지 않게
+        scr = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        avail = scr.availableGeometry().height() - px(60) if scr else px(900)
+        want = body.sizeHint().height() + px(80)
+        wide = body.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + px(40)
+        self.resize(max(px(660), wide), max(px(420), min(want, avail)))
+        body.setMinimumWidth(body.sizeHint().width())   # 가로는 안 잘리게 (세로만 스크롤)
 
     def _slot_box(self) -> QGroupBox:
         """자리별 로그인 계정: 작업장 n자리 계정 → 그 PC 실행기 (자동으로 바뀜). 들어갔는지도 보여 줌."""
