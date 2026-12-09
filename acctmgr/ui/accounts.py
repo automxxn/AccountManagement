@@ -8,7 +8,7 @@ from collections import Counter
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemDelegate, QAbstractItemView, QApplication, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
-    QMessageBox, QPushButton,
+    QFrame, QMessageBox, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -18,8 +18,8 @@ from ..models import (
 )
 from .bg import bg, reload_async
 from .common import (
-    WARN, FlowLayout, GridDelegate, T, button, confirm_banned_game, copy_text, group, muted, page_header, px, run_safely,
-    style_table,
+    WARN, FlowLayout, GridDelegate, T, button, confirm_banned_game, copy_text, game_colors, group, muted, page_header, px,
+    run_safely, status_color, style_table,
 )
 from .dialogs import AccountDialog, CharacterDialog
 from .sheet import (
@@ -180,18 +180,23 @@ class AccountsTab(QWidget):
         self.filter_group.idClicked.connect(self._status_clicked)
         self.filter_btns: dict[str, QPushButton] = {}
         self.filters: list[str] = []
+        self.filter_labels: dict[str, str] = {}
+        self._counts: dict[str, int] = {}
         frow = QHBoxLayout()
-        frow.setSpacing(6)
-        chips = QWidget()
-        self.chip_row = FlowLayout(chips, spacing=6)   # 필터가 많으면 다음 줄로 (창을 좁혀도 잘리지 않게)
-        frow.addWidget(chips, 1)
+        frow.setSpacing(px(12))
+        # 필터: 상태 / 게임별(용도 색) / 기타로 줄을 나눔. 칸이 좁으면 줄 안에서 다음 줄로
+        self.filter_box = QWidget()
+        self.filter_lay = QVBoxLayout(self.filter_box)
+        self.filter_lay.setContentsMargins(0, 0, 0, 0)
+        self.filter_lay.setSpacing(px(6))
+        frow.addWidget(self.filter_box, 1)
         self._build_filters()
         self.search = QLineEdit()
         self.search.setPlaceholderText("명의자, 아이디, 닉네임, 비고로 찾기")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(px(220))
         self.search.textChanged.connect(self._render)
-        frow.addWidget(self.search)
+        frow.addWidget(self.search, 0, Qt.AlignTop)
 
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
@@ -257,6 +262,30 @@ class AccountsTab(QWidget):
 
     def restyle(self) -> None:
         self.nav.apply()
+        self._build_filters()      # 게임·상태 색이 테마를 따라가게
+        self._apply_counts()
+
+    def _filter_row(self, title: str) -> FlowLayout:
+        row = QHBoxLayout()
+        row.setSpacing(px(8))
+        lab = QLabel(title)
+        lab.setStyleSheet(f"color:{T('muted')}; font-weight:bold;")
+        lab.setFixedWidth(px(34))
+        lab.setContentsMargins(0, px(6), 0, 0)     # 칩 글자 높이에 맞춤
+        row.addWidget(lab, 0, Qt.AlignTop)
+        w = QWidget()
+        flow = FlowLayout(w, spacing=px(6))
+        row.addWidget(w, 1)
+        holder = QWidget()
+        holder.setLayout(row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.filter_lay.addWidget(holder)
+        return flow
+
+    @staticmethod
+    def _chip_css(on_bg: str, on_fg: str, text: str = "") -> str:
+        return ((f"QPushButton#chip {{ color:{text}; }}" if text else "")
+                + f"QPushButton#chip:checked {{ background:{on_bg}; border-color:{on_bg}; color:{on_fg}; }}")
 
     def _build_filters(self) -> None:
         """필터 버튼을 (다시) 만든다. 게임이 추가되면 '○○가능'·'○○정지' 버튼이 생긴다.
@@ -269,10 +298,22 @@ class AccountsTab(QWidget):
             b.setParent(None)
             b.deleteLater()
         self.filter_btns.clear()
+        while self.filter_lay.count():
+            it = self.filter_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
         self.filters = filter_names()
-        for i, name in enumerate(self.filters):
-            b = button(name, "chip")
+        self.filter_labels = {}
+        surface = T("surface")
+
+        def make(name: str, label: str, css: str = "") -> QPushButton:
+            i = self.filters.index(name)
+            b = button(label, "chip")
             b.setCheckable(True)
+            if css:
+                b.setStyleSheet(css)
             if name in STATUS_FILTERS:
                 self.filter_group.addButton(b, i)
             else:
@@ -280,8 +321,45 @@ class AccountsTab(QWidget):
                 b.setChecked(name in extras)
                 b.toggled.connect(lambda _on: self._render())
             self.filter_btns[name] = b
-            self.chip_row.addWidget(b)
+            self.filter_labels[name] = label
+            return b
+
+        # 1) 상태: 하나만 (상태 색)
+        row = self._filter_row("상태")
+        for name in STATUS_FILTERS:
+            col = status_color(name) if name != "전체" else ""
+            row.addWidget(make(name, name, self._chip_css(col, surface, col) if col else ""))
+        # 2) 게임별: 용도 색으로 묶은 칸 [게임 | 가능 | 정지]
+        row = self._filter_row("게임")
+        for g in GAMES:
+            bg, fg = game_colors(g)
+            box = QFrame()
+            box.setObjectName("gameFilter")
+            box.setStyleSheet(f"QFrame#gameFilter {{ border:1px solid {bg}; border-radius:{px(17)}px; background:transparent; }}")
+            h = QHBoxLayout(box)
+            h.setContentsMargins(px(3), px(2), px(3), px(2))
+            h.setSpacing(px(4))
+            tag = QLabel(g)
+            tag.setStyleSheet(f"background:{bg}; color:{fg}; border-radius:{px(12)}px; padding:{px(3)}px {px(10)}px; font-weight:bold;")
+            h.addWidget(tag)
+            h.addWidget(make(f"{g}가능", "가능", self._chip_css(bg, fg)))
+            h.addWidget(make(f"{g}정지", "정지", self._chip_css(T("danger"), surface, T("danger"))))
+            row.addWidget(box)
+        # 3) 기타
+        row = self._filter_row("기타")
+        for name in extra_filter_names():
+            if name in {f"{g}{k}" for g in GAMES for k in ("가능", "정지")}:
+                continue
+            danger = name in (BAN_USE_FILTER, "삭제 요청")
+            row.addWidget(make(name, name, self._chip_css(T("danger"), surface, T("danger")) if danger else ""))
         (self.filter_btns.get(current) or self.filter_btns["전체"]).setChecked(True)
+        if "삭제 요청" in self.filter_btns:
+            self.filter_btns["삭제 요청"].setVisible(self.repo.me.is_admin and self.repo.is_cloud)
+
+    def _apply_counts(self) -> None:
+        for name, b in self.filter_btns.items():
+            if name in self._counts:
+                b.setText(f"{self.filter_labels.get(name, name)} {self._counts[name]}")
 
     def _status_filter(self) -> str:
         idx = self.filter_group.checkedId()
@@ -375,7 +453,7 @@ class AccountsTab(QWidget):
         self.dups = {a.id for a in self.accs if keys[norm_login(a.login_id)] > 1}
         tests = self._tests()
         n = {name: sum(1 for a in self.accs if tests[name](a)) for name in self.filters}
-        self.filter_btns["삭제 요청"].setVisible(self.repo.me.is_admin and self.repo.is_cloud)
+        self._counts = n
         req = n["삭제 요청"]
         self.req_banner.setVisible(bool(req) and self.repo.me.is_admin)
         self.req_banner.setText(f"<b>근무자가 삭제를 요청한 계정이 {req}개 있어요.</b> "
@@ -384,8 +462,7 @@ class AccountsTab(QWidget):
         self.ban_banner.setVisible(bool(bad))
         self.ban_banner.setText(f"<span style='color:{T('danger')}'><b>{WARN} 정지된 게임을 용도로 쓰고 있는 계정이 {bad}개 있어요.</b></span> "
                                 f"게임 종류(용도)를 다른 게임으로 바꿔 주세요. 눌러서 그 계정만 보기")
-        for name, b in self.filter_btns.items():
-            b.setText(f"{name} {n[name]}")
+        self._apply_counts()
         self._render()
 
     def _show_held(self) -> None:
