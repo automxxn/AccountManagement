@@ -28,7 +28,7 @@ from ..db import RepoError
 from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
-from .pcboard import PcBoard
+from .pcboard import PcBoard, pc_tab_allowed
 from .schedlines import best_sessions, card_key, late_counts, pc_lines
 from .tasks import TaskPanel
 from .common import (
@@ -176,6 +176,9 @@ class ScheduleTab(QWidget):
         top = QHBoxLayout()
         top.setSpacing(8)
         bar, self.view_group = chip_bar(["오늘 일정", "PC 현황판", "파티", "시간표 짜기"], self._switch)
+        if pc_tab_allowed(repo):
+            # PC 조종 탭이 있는 사람은 PC 현황판이 PC 조종 [시간표만 / 같이 보기]로 합쳐져 있음 (같은 판이 두 군데 없게)
+            self.view_group.button(1).hide()
         top.addWidget(bar, 1)
         self.task_btn = button("처리할 일", "chip")
         self.task_btn.setCheckable(True)
@@ -211,6 +214,16 @@ class ScheduleTab(QWidget):
         self.tasks.setVisible(on)
         if on:
             self.tasks.refresh()
+
+    # ----- 처리할 일 칸이 부르는 것
+    def task_pcs(self) -> list:
+        return self.board.pcs
+
+    def task_accs(self) -> dict:
+        return self.board.accs
+
+    def checks_changed(self) -> None:
+        self.board.refresh()
 
     # ----- 메인 창과 약속한 것: fetch(뒤에서 읽기) → show_data(그리기), restyle
     @property

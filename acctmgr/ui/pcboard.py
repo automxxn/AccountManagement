@@ -21,6 +21,12 @@ SLOT_IMG = 44  # 자리 이미지 한 변 (화면 배율 반영 전)
 SLOT_ROWS = 4  # 카드마다 자리 칸을 이만큼은 미리 잡아 둠 (계정 수가 달라도 카드 크기·위치가 같게, 더 많으면 늘어남)
 
 
+def pc_tab_allowed(repo) -> bool:
+    """PC 조종 탭이 보이는 사람: 관리자, 또는 'PC 조종'·'실행기 연결' 권한을 받은 사람 (서버 팀일 때)."""
+    me = repo.me
+    return bool(getattr(repo, "is_cloud", False) and (me.is_admin or me.can("can_control_pc") or me.can("can_link_agent")))
+
+
 class ElidedLabel(QLabel):
     """칸보다 긴 글은 줄여서 보여 줌 (전체는 툴팁).
     lines=2면 한 줄에 안 들어갈 때 두 줄까지 쓰고, 그래도 넘치면 끝을 '…'로."""
@@ -312,9 +318,15 @@ class PcCard(QFrame):
         v.addWidget(self.line)
         self.last = ElidedLabel("", "cardSmall")   # 마지막 명령 · 상태 · 결과 (전체는 툴팁)
         v.addWidget(self.last)
-        if board.mode == "schedule":       # 시간표 화면: 명령 보내기와 관련된 것은 빼고 보기만
-            for w in (self.box, self.set_btn, self.state, self.now, self.line, self.last):
-                w.hide()
+        self.apply_mode()
+
+    def apply_mode(self) -> None:
+        """시간표만 보기: 명령 보내기와 관련된 것(체크·설정·실행기 상태·명령 기록)은 빼고 보기만."""
+        ctl = self.board.mode != "schedule"
+        for w in (self.box, self.set_btn, self.state, self.now, self.line, self.last):
+            w.setVisible(ctl)
+        if ctl:
+            self.set_faded(False)
 
     def set_faded(self, on: bool) -> None:
         """시간표 화면: 접속할 시간이 아닌 카드는 통째로 흐리게 (비활성처럼)."""
@@ -451,7 +463,8 @@ class PcBoard(QScrollArea):
     def __init__(self, tab, mode: str = "control"):
         super().__init__()
         self.tab = tab
-        self.mode = mode          # control = PC 조종 (체크·설정·명령 기록), schedule = 시간표 화면 (보기만)
+        # control = PC 조종만 (체크·설정·명령 기록), schedule = 시간표만 (보기만), both = 둘 다 (조종 + 오늘 시간표)
+        self.mode = mode
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         host = QWidget()
@@ -467,6 +480,13 @@ class PcBoard(QScrollArea):
         self._cols = 0
         self.current: int | None = None
         self.nav = _BoardNav(self)
+
+    def set_mode(self, mode: str) -> None:
+        if mode == self.mode:
+            return
+        self.mode = mode
+        for card in self.cards.values():
+            card.apply_mode()
 
     # ------------------------------------------------------------ 배치
     def cols(self) -> int:
@@ -554,7 +574,7 @@ class PcBoard(QScrollArea):
         self.set_pcs([p.id for p in pcs])
         counts = {"on": 0, "busy": 0, "off": 0, "none": 0}
         mine = getattr(tab.repo, "team_id", None)
-        lines_of = getattr(tab, "sched_lines", None)
+        lines_of = getattr(tab, "sched_lines", None) if self.mode != "control" else None   # PC 조종만 = 시간표 줄 없음
         all_lines = {pc.id: lines_of(pc) for pc in pcs} if lines_of else {}
         sched_rows = max((len(x) for x in all_lines.values()), default=0)
         for pc in pcs:
@@ -603,8 +623,10 @@ class PcBoard(QScrollArea):
                 _repolish(card, off=dim, sched=sk)
                 card.set_faded(dim)
             else:
+                # 실행기가 꺼졌거나 없으면 어둡게. 같이 보기면 테두리로 시간표도 (초록 = 접속할 시간, 주황 = 처리 지연)
                 dim = key in ("off", "none")
-                _repolish(card, off=dim)
+                sk = card_key(lines) if self.mode == "both" else ""
+                _repolish(card, off=dim, sched=sk if sk in ("on", "late") else "")
 
             card.set_slot_count(len(pc.slots))
             accs = getattr(tab, "accs", {})
@@ -671,7 +693,7 @@ class PcBoard(QScrollArea):
                 card.last.setText("마지막: 보낸 명령 없음")
                 card.last.setToolTip("")
                 _color(card.last, "faint")
-            card.set_checked(pc.id in tab.checked)
+            card.set_checked(pc.id in tab.checked and self.mode != "schedule")   # 시간표만 보기에서는 체크 표시 안 함
             card.set_current(pc.id == tab.current_pc)
         return counts
 

@@ -1,4 +1,6 @@
-"""시간표 메뉴 오른쪽 '처리할 일' (기존 관제탑의 처리할 일 · 지연을 옮김).
+"""시간표 · PC 조종 현황판 오른쪽 '처리할 일' (기존 관제탑의 처리할 일 · 지연을 옮김).
+
+붙는 화면(tab)이 줄 것: repo, S(시간표), task_pcs(), task_accs(), checks_changed(), isVisible().
 
 - 위: 처리 지연 = 지난 6시간 안의 접속·종료 중 아직 [처리] 안 한 것 (없으면 '밀린 일 없음')
 - 아래: 다음 일정 · 24시간 (처음엔 12개, 더 보기로 전부)
@@ -83,11 +85,11 @@ class TaskPanel(QFrame):
         if checks is not None:
             self.checks = dict(checks)
         self.refresh()
-        if changed and self.tab.board.isVisible():
-            self.tab.board.refresh()     # 다른 사람이 처리한 것 → 현황판 지연 표시도
+        if changed:
+            self.tab.checks_changed()    # 다른 사람이 처리한 것 → 현황판 지연 표시도
 
     def _tick(self) -> None:
-        if not self.isVisible() or self._polling:
+        if not self.tab.isVisible() or self._polling:   # 칸을 숨겨도 현황판 지연 표시에 씀
             return
         self._polling = True
 
@@ -106,11 +108,11 @@ class TaskPanel(QFrame):
         self.refresh()
 
     def _nick(self, acct: int, grp: str) -> str:
-        pc = next((p for p in getattr(self.tab.board, "pcs", []) if p.no == acct), None)
+        pc = next((p for p in self.tab.task_pcs() if p.no == acct), None)
         if pc is None:
             return ""
         slot = 1 if grp == "A" else 2
-        _aid, acc, _game, ch = slot_view(pc, slot, getattr(self.tab.board, "accs", {}))
+        _aid, acc, _game, ch = slot_view(pc, slot, self.tab.task_accs())
         return ch.nickname if ch else ""
 
     def _press(self, ev: dict, done_now: bool) -> None:
@@ -122,7 +124,7 @@ class TaskPanel(QFrame):
             now = E.local_dt(E.kst_now_ms()).strftime("%Y-%m-%dT%H:%M:%S")
             self.checks[key] = {"by": self.repo.me.display_name, "at": now, "tm": tm}
         self.refresh()
-        self.tab.board.refresh()      # 현황판 카드의 지연 표시도 바로
+        self.tab.checks_changed()     # 현황판 카드의 지연 표시도 바로
 
         def fail(e) -> None:
             QMessageBox.warning(self, "처리 안 됨", str(e))

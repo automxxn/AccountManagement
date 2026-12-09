@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QMenu, QApplication, QFrame,
+    QMenu, QApplication, QButtonGroup, QFrame,
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLineEdit,
     QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
@@ -30,10 +30,18 @@ from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard
-from .schedlines import best_sessions, pc_lines
+from .schedlines import best_sessions, card_key, late_counts, pc_lines
+from .tasks import TaskPanel
 from .. import schedule as E
 from .sheet import SheetNav
 from .wallpaper import WallpaperDialog, wallpaper_arg
+
+# 현황판 보기: 키 → (키, 칩 글, 툴팁)
+BOARD_MODES = {
+    "both": ("both", "같이 보기", "PC 조종(체크·설정·실행기 상태)과 오늘 시간표·처리 지연을 한 카드에"),
+    "control": ("control", "PC 조종만", "실행기 상태와 명령만 (시간표 줄 없음)"),
+    "schedule": ("schedule", "시간표만", "오늘 시간표만 (명령 버튼·명령 기록은 숨김). 접속할 시간이 아닌 카드는 어둡게"),
+}
 
 COLS = ["", "번호", "컴퓨터", "실행기", "실행기 팀 (코드)", "지금 상태", "A (1자리)", "B (2자리)", "마지막 명령", "결과", ""]
 SLOT_COL = 6               # 자리 계정 열이 시작하는 곳 (1자리부터 그 컴퓨터들의 가장 많은 자리 수만큼)
@@ -871,6 +879,10 @@ class AgentsTab(QWidget):
         self.sched_S = None                         # 팀 시간표 (현황판 카드에 오늘 시간표 한 줄)
         self._sched_best: dict = {}
         self._sched_now = 0
+        self._late: dict = {}                       # 번호 → 처리 안 한 지난 일정 수
+        self.board_mode = _sheet.settings().value("pc_board_mode", "both")   # 현황판 보기: both / control / schedule
+        if self.board_mode not in BOARD_MODES:
+            self.board_mode = "both"
 
         hint = QLabel("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
                       "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [다른 자리] = 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
@@ -1036,17 +1048,45 @@ class AgentsTab(QWidget):
         self.pend_nav = SheetNav(self.pend, "zoom_pc_pend", self.restyle)
         pl.addWidget(self.pend)
 
-        # 현황판 (카드) 보기: 표와 같은 내용을 컴퓨터마다 블록 하나로
-        self.board = PcBoard(self)
+        # 현황판 (카드) 보기: 표와 같은 내용을 컴퓨터마다 블록 하나로.
+        # 위 칩으로 [같이 보기 / PC 조종만 / 시간표만], 오른쪽에 처리할 일 (시간표 탭과 같은 것)
+        self.board = PcBoard(self, mode=self.board_mode)
         self.legend = QLabel()
         self.legend.setTextFormat(Qt.RichText)
         self.legend.setWordWrap(True)   # 좁은 창에서 창 폭을 늘리지 않게
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(px(6))
+        self.mode_group = QButtonGroup(self)
+        for i, (key, text, tip) in enumerate(BOARD_MODES.values()):
+            b = button(text, "chip", None, tip)
+            b.setCheckable(True)
+            b.setChecked(key == self.board_mode)
+            self.mode_group.addButton(b, i)
+            mode_row.addWidget(b)
+        self.mode_group.idClicked.connect(self._mode_clicked)
+        mode_row.addStretch(1)
+        self.task_btn = button("처리할 일", "chip")
+        self.task_btn.setCheckable(True)
+        self.task_btn.setChecked(_sheet.settings().value("pc_task_open", "1") != "0")
+        self.task_btn.setToolTip("오른쪽 '처리할 일' 칸 보이기 · 숨기기 (이 PC에 기억해요)")
+        self.task_btn.toggled.connect(self._task_toggled)
+        mode_row.addWidget(self.task_btn)
+        self.tasks = TaskPanel(self)
+        self.tasks.setFixedWidth(px(410))
         board_page = QWidget()
         bpl = QVBoxLayout(board_page)
         bpl.setContentsMargins(0, 0, 0, 0)
         bpl.setSpacing(px(8))
-        bpl.addWidget(self.legend)
-        bpl.addWidget(self.board, 1)
+        bpl.addLayout(mode_row)
+        board_body = QHBoxLayout()
+        board_body.setSpacing(px(14))
+        board_left = QVBoxLayout()
+        board_left.setSpacing(px(8))
+        board_left.addWidget(self.legend)
+        board_left.addWidget(self.board, 1)
+        board_body.addLayout(board_left, 1)
+        board_body.addWidget(self.tasks)
+        bpl.addLayout(board_body, 1)
         self.view = QStackedWidget()
         self.view.addWidget(self.table)
         self.view.addWidget(board_page)
@@ -1159,7 +1199,12 @@ class AgentsTab(QWidget):
         except (AttributeError, RepoError) as e:
             logsetup.log.warning("PC 조종: 시간표 읽기 실패: %s", e)
             sched = None
-        return pcs, names, self._fetch_tick([p.id for p in pcs]), {a.id: a for a in accs}, sched
+        try:
+            checks = self.repo.load_schedule_checks()   # 처리할 일 · 처리 지연
+        except (AttributeError, RepoError) as e:
+            logsetup.log.warning("PC 조종: 처리 체크 읽기 실패: %s", e)
+            checks = None
+        return pcs, names, self._fetch_tick([p.id for p in pcs]), {a.id: a for a in accs}, sched, checks
 
     def show_data(self, data) -> None:
         self.pcs, self.acc_names, tick = data[:3]
@@ -1169,13 +1214,62 @@ class AgentsTab(QWidget):
             d = data[4] or {}
             self.sched_S = E.Schedule(d.get("sched") or {}, d.get("use_check") or {}, d.get("parties") or [],
                                       d.get("settings") or {}, seed_nums=[str(p.no) for p in self.pcs]) if d.get("sched") else None
+        if len(data) > 5 and data[5] is not None:
+            self.tasks.checks = dict(data[5])
+        self._apply_mode()
         self._show_tick(tick)
+        self.tasks.refresh()
 
     def sched_lines(self, pc) -> list[tuple]:
-        """현황판 카드의 오늘 시간표 줄 (시간표가 있는 팀만)."""
+        """현황판 카드의 오늘 시간표 줄 (시간표가 있는 팀만). 처리 지연이 있으면 맨 위에."""
         if self.sched_S is None:
             return []
-        return pc_lines(self.sched_S, self._sched_best, pc.no, self._sched_now)
+        lines = pc_lines(self.sched_S, self._sched_best, pc.no, self._sched_now)
+        n = self._late.get(pc.no, 0)
+        if n:
+            lines = [("late", f"● 처리 지연 {n}건", "지난 6시간 안의 접속·종료 중 아직 [처리] 안 한 것 (오른쪽 처리할 일)")] + lines
+        return lines
+
+    # ----- 처리할 일 칸이 부르는 것
+    @property
+    def S(self):
+        return self.sched_S
+
+    def task_pcs(self) -> list:
+        return self.pcs
+
+    def task_accs(self) -> dict:
+        return self.accs
+
+    def checks_changed(self) -> None:
+        if self.board_mode != "control":
+            self._render_board()
+
+    # ----- 현황판 보기 (같이 / PC 조종만 / 시간표만)
+    def _mode_clicked(self, i: int) -> None:
+        self.board_mode = list(BOARD_MODES)[i]
+        _sheet.settings().setValue("pc_board_mode", self.board_mode)
+        self._apply_mode()
+        self._render_board()
+
+    def _task_toggled(self, on: bool) -> None:
+        _sheet.settings().setValue("pc_task_open", "1" if on else "0")
+        self._apply_mode()
+        if on:
+            self.tasks.refresh()
+
+    def _apply_mode(self) -> None:
+        """보기에 맞춰 카드·처리할 일 칸·실행 메뉴·최근 명령을 보이거나 숨김."""
+        m = self.board_mode
+        board = self.view.currentIndex() == 1
+        self.board.set_mode(m)
+        sched = m != "control"
+        self.task_btn.setVisible(sched and self.sched_S is not None)
+        self.tasks.setVisible(sched and self.sched_S is not None and self.task_btn.isChecked())
+        only_sched = board and m == "schedule"       # 시간표만: 명령 버튼·명령 기록은 숨김 (보기만)
+        self.menu_fold.setVisible(not only_sched)
+        self.bottom.setVisible(not only_sched)
+        QTimer.singleShot(0, self._fit_split)
 
     def _fetch_tick(self, pc_ids: list[int]):
         try:
@@ -1388,6 +1482,7 @@ class AgentsTab(QWidget):
 
     def restyle(self) -> None:
         refresh_block_icons(self)
+        self.tasks.setFixedWidth(px(410))
         self.cmd_grid.relayout(force=True)
         QTimer.singleShot(0, self._fit_split)
         self.table.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "nav", None), 40))
@@ -1422,6 +1517,7 @@ class AgentsTab(QWidget):
     # ---------------------------------------------------------------- 현황판
     def _set_view(self, board: bool, save: bool = True) -> None:
         self.view.setCurrentIndex(1 if board else 0)
+        self._apply_mode()
         self.cols_group.setVisible(board)
         for lab, on in zip(self.view_labels, (False, True)):
             lab.setStyleSheet(f"color:{T('ink') if on == board else T('muted')};"
@@ -1505,12 +1601,31 @@ class AgentsTab(QWidget):
     def _render_board(self) -> None:
         self._sched_now = E.kst_now_ms()
         self._sched_best = best_sessions(self.sched_S, self._sched_now)
+        m = self.board_mode
+        S = self.sched_S
+        self._late = late_counts(S, self.tasks.checks, self._sched_now) if (S is not None and m != "control") else {}
         n = self.board.render()
-        dot = lambda key, sym, text, k: (f"<span style='color:{T(key)}'>{sym}</span> {text} <b>{n[k]}</b>")
-        self.legend.setText("&nbsp;&nbsp;&nbsp;".join([
-            dot("success", "●", "켜짐", "on"), dot("accent_text", "●", "작업 중", "busy"),
-            dot("danger", "●", "꺼짐", "off"), dot("faint", "○", "실행기 없음", "none"),
-        ]) + f"&nbsp;&nbsp;&nbsp;<span style='color:{T('muted')}'>· 카드 누르기 = 체크(명령 대상) + 아래에 명령 기록 · 휠 = 위아래, Shift+휠 = 좌우, 휠 버튼 누른 채 끌기 = 상하좌우</span>")
+        dot = lambda key, sym, text, v: (f"<span style='color:{T(key)}'>{sym}</span> {text} <b>{v}</b>")
+        sc = {"on": 0, "off": 0, "late": 0}           # 시간표: 접속할 시간 / 아님 / 처리 지연 (컴퓨터 수)
+        if S is not None and m != "control":
+            for pc in self.pcs:
+                ck = card_key([x for x in self.sched_lines(pc) if x[0] != "late"])
+                sc["on" if ck == "on" else "off"] += 1
+                sc["late"] += self._late.get(pc.no, 0) > 0
+        pc_dots = [dot("success", "●", "켜짐", n["on"]), dot("accent_text", "●", "작업 중", n["busy"]),
+                   dot("danger", "●", "꺼짐", n["off"]), dot("faint", "○", "실행기 없음", n["none"])]
+        sch_dots = [dot("success", "●", "접속할 시간", sc["on"]), dot("muted", "○", "아님", sc["off"]),
+                    dot("warn", "●", "처리 지연", sc["late"])]
+        nav = "휠 = 위아래, Shift+휠 = 좌우, 휠 버튼 누른 채 끌기 = 상하좌우"
+        if m == "control" or S is None:
+            parts, tip = pc_dots, "카드 누르기 = 체크(명령 대상) + 아래에 명령 기록 · " + nav
+        elif m == "schedule":
+            parts, tip = sch_dots, f"지금 {E.local_dt(self._sched_now).strftime('%H:%M')} (한국 시간) · 어둡게 = 접속할 시간 아님 · " + nav
+        else:
+            parts = pc_dots + ["<span style='color:" + T("faint") + "'>|</span> 시간표"] + sch_dots
+            tip = "초록 테두리 = 접속할 시간 · 주황 테두리 = 처리 지연 · 카드 누르기 = 체크 + 아래에 명령 기록"
+        self.legend.setText("&nbsp;&nbsp;&nbsp;".join(parts)
+                            + f"&nbsp;&nbsp;&nbsp;<span style='color:{T('muted')}'>· {tip}</span>")
 
     def _check_all(self, on: bool) -> None:
         self.checked = {p.id for p in self.pcs} if on else set()
