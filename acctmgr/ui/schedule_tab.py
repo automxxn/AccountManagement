@@ -30,6 +30,7 @@ from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard, pc_tab_allowed
 from .schedlines import best_sessions, card_key, late_counts, pc_lines
+from .schedviews import PatternView, WeekView
 from .tasks import TaskPanel
 from .common import (
     FlowLayout, StatCard, T, block, button, group, muted, page_header, px, style_table, wheel_only_when_focused,
@@ -175,10 +176,10 @@ class ScheduleTab(QWidget):
         left.setSpacing(10)
         top = QHBoxLayout()
         top.setSpacing(8)
-        bar, self.view_group = chip_bar(["오늘 일정", "PC 현황판", "파티", "시간표 짜기"], self._switch)
+        bar, self.view_group = chip_bar(["오늘 일정", "주간 일정", "PC 현황판", "파티", "패턴 점검", "시간표 짜기"], self._switch)
         if pc_tab_allowed(repo):
             # PC 조종 탭이 있는 사람은 PC 현황판이 PC 조종 [시간표만 / 같이 보기]로 합쳐져 있음 (같은 판이 두 군데 없게)
-            self.view_group.button(1).hide()
+            self.view_group.button(2).hide()
         top.addWidget(bar, 1)
         self.task_btn = button("처리할 일", "chip")
         self.task_btn.setCheckable(True)
@@ -192,10 +193,12 @@ class ScheduleTab(QWidget):
         left.addWidget(self.empty_hint)
         self.stack = QStackedWidget()
         self.today = TodayView(self)
+        self.week = WeekView(self)
         self.board = BoardView(self)
         self.party = PartyView(self)
+        self.pattern = PatternView(self)
         self.gen = GenView(self)
-        self.views = (self.today, self.board, self.party, self.gen)
+        self.views = (self.today, self.week, self.board, self.party, self.pattern, self.gen)
         for v in self.views:
             self.stack.addWidget(v)
         left.addWidget(self.stack, 1)
