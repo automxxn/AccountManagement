@@ -923,8 +923,9 @@ class AgentsTab(QWidget):
             manage.append(button("실행기 초기화", "danger", self._reset_checked,
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
         manage_block = block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결") if manage else None
-        self.cmd_grid = BlockGrid([sel_block, ld_block, login_block, amp_block, map_block, mem_block,
-                                   launcher, pc_block, set_block, manage_block], max_cols=3, spacing=px(8))
+        # 두 칸씩 짝: 보낼 컴퓨터/컴퓨터 · LD CLOUD/로그인 · AMP/MAP · Mem Reduct/실행기 · 연결 관리/실행기 설정
+        self.cmd_grid = BlockGrid([sel_block, pc_block, ld_block, login_block, amp_block, map_block,
+                                   mem_block, launcher, manage_block, set_block], max_cols=2, spacing=px(8))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
