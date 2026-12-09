@@ -69,10 +69,18 @@ class InlineDelegate(GridDelegate):
 BAN_USE_FILTER = "정지 게임 용도"   # 정지된 게임을 용도로 쓰고 있는 계정 → 용도를 바꿔야 함
 
 
+STATUS_FILTERS = ["전체", STATUS_AVAILABLE, STATUS_IN_USE, STATUS_BANNED, STATUS_AUTH, STATUS_WITHDRAWN]
+
+
+def extra_filter_names() -> list[str]:
+    """여러 개 같이 켤 수 있는 필터: 게임별 가능 + 게임별 정지 + 나머지 (켠 것을 모두 만족하는 계정만)"""
+    return ([f"{g}가능" for g in GAMES] + [f"{g}정지" for g in GAMES]
+            + [BAN_USE_FILTER, "OTP 있음", "지정PC", "중복 의심", "삭제 요청"])
+
+
 def filter_names() -> list[str]:
-    """필터 버튼: 상태 5가지 + 게임별 정지 + 중복 의심 + 삭제 요청 (게임 목록에 따라 바뀜)"""
-    return (["전체", STATUS_AVAILABLE, STATUS_IN_USE, STATUS_BANNED, STATUS_AUTH, STATUS_WITHDRAWN]
-            + [f"{g}정지" for g in GAMES] + [BAN_USE_FILTER, "OTP 있음", "지정PC", "중복 의심", "삭제 요청"])
+    """필터 버튼 전부: 상태(하나만 고름) + 여러 개 켜는 필터 (게임 목록에 따라 바뀜)"""
+    return STATUS_FILTERS + extra_filter_names()
 
 
 class GamesDialog(QDialog):
@@ -159,17 +167,17 @@ class AccountsTab(QWidget):
         self.req_banner.setTextFormat(Qt.RichText)
         self.req_banner.setCursor(Qt.PointingHandCursor)
         self.req_banner.setVisible(False)
-        self.req_banner.mousePressEvent = lambda e: self.filter_btns["삭제 요청"].click()
+        self.req_banner.mousePressEvent = lambda e: self._only_filter("삭제 요청")
         # 정지된 게임을 용도로 쓰고 있는 계정 알림 (용도를 바꿔야 함)
         self.ban_banner = QLabel()
         self.ban_banner.setObjectName("hintBox")
         self.ban_banner.setTextFormat(Qt.RichText)
         self.ban_banner.setCursor(Qt.PointingHandCursor)
         self.ban_banner.setVisible(False)
-        self.ban_banner.mousePressEvent = lambda e: self.filter_btns[BAN_USE_FILTER].click()
+        self.ban_banner.mousePressEvent = lambda e: self._only_filter(BAN_USE_FILTER)
 
-        self.filter_group = QButtonGroup(self)
-        self.filter_group.idClicked.connect(lambda _: self._render())
+        self.filter_group = QButtonGroup(self)   # 상태 필터: 하나만
+        self.filter_group.idClicked.connect(self._status_clicked)
         self.filter_btns: dict[str, QPushButton] = {}
         self.filters: list[str] = []
         frow = QHBoxLayout()
@@ -251,10 +259,13 @@ class AccountsTab(QWidget):
         self.nav.apply()
 
     def _build_filters(self) -> None:
-        """필터 버튼을 (다시) 만든다. 게임이 추가되면 '○○정지' 버튼이 생긴다."""
-        current = self.filters[self.filter_group.checkedId()] if self.filters and self.filter_group.checkedId() >= 0 else "전체"
+        """필터 버튼을 (다시) 만든다. 게임이 추가되면 '○○가능'·'○○정지' 버튼이 생긴다.
+        상태(전체·사용가능·…)는 하나만, 나머지는 여러 개를 같이 켤 수 있다 (켠 것을 모두 만족하는 계정만)."""
+        current = self._status_filter() if self.filters else "전체"
+        extras = self._extra_filters() if self.filters else set()
         for b in list(self.filter_btns.values()):
-            self.filter_group.removeButton(b)
+            if self.filter_group.id(b) >= 0:
+                self.filter_group.removeButton(b)
             b.setParent(None)
             b.deleteLater()
         self.filter_btns.clear()
@@ -262,10 +273,42 @@ class AccountsTab(QWidget):
         for i, name in enumerate(self.filters):
             b = button(name, "chip")
             b.setCheckable(True)
-            self.filter_group.addButton(b, i)
+            if name in STATUS_FILTERS:
+                self.filter_group.addButton(b, i)
+            else:
+                b.setToolTip("여러 개를 같이 켤 수 있어요 (켠 것을 모두 만족하는 계정만 보여요)")
+                b.setChecked(name in extras)
+                b.toggled.connect(lambda _on: self._render())
             self.filter_btns[name] = b
             self.chip_row.addWidget(b)
         (self.filter_btns.get(current) or self.filter_btns["전체"]).setChecked(True)
+
+    def _status_filter(self) -> str:
+        idx = self.filter_group.checkedId()
+        return self.filters[idx] if 0 <= idx < len(self.filters) else "전체"
+
+    def _extra_filters(self) -> set[str]:
+        return {n for n, b in self.filter_btns.items() if n not in STATUS_FILTERS and b.isChecked()}
+
+    def _set_extras(self, on: set[str]) -> None:
+        """여러 개 필터를 한꺼번에 바꾸고 한 번만 다시 그린다."""
+        for n, b in self.filter_btns.items():
+            if n not in STATUS_FILTERS and b.isChecked() != (n in on):
+                b.blockSignals(True)
+                b.setChecked(n in on)
+                b.blockSignals(False)
+
+    def _status_clicked(self, _id: int) -> None:
+        """[전체]를 누르면 켜 둔 다른 필터도 모두 끈다."""
+        if self._status_filter() == "전체":
+            self._set_extras(set())
+        self._render()
+
+    def _only_filter(self, name: str) -> None:
+        """알림 줄을 눌렀을 때: 그 필터 하나만 보기."""
+        self.filter_btns["전체"].setChecked(True)
+        self._set_extras({name})
+        self._render()
 
     def games_changed(self) -> None:
         """게임 목록이 바뀌었을 때: 필터 버튼과 표 열을 다시 만든다."""
@@ -290,6 +333,8 @@ class AccountsTab(QWidget):
         }
         for g in GAMES:
             t[f"{g}정지"] = lambda a, g=g: a.ban(g).active()
+            # 그 게임을 할 수 있는 계정: 그 게임이 정지가 아니고, 탈퇴·인증불가·삭제 요청이 아님 (자리에 있어도 포함)
+            t[f"{g}가능"] = lambda a, g=g: a.usable and not a.ban(g).active()
         return t
 
     def _manage_games(self) -> None:
@@ -349,11 +394,10 @@ class AccountsTab(QWidget):
             self.show_data(data)
 
     def _visible(self) -> list[Account]:
-        idx = self.filter_group.checkedId()
-        f = self.filters[idx] if 0 <= idx < len(self.filters) else "전체"
         q = self.search.text().strip().lower()
-        test = self._tests().get(f, lambda a: True)
-        out = [a for a in self.accs if test(a) and (not q or q in a.search_text())]
+        tests = self._tests()
+        on = [tests.get(self._status_filter(), lambda a: True)] + [tests[n] for n in self._extra_filters() if n in tests]
+        out = [a for a in self.accs if all(t(a) for t in on) and (not q or q in a.search_text())]
         # 사용중 → 사용가능 → 정지 → 인증불가 → 탈퇴 순, 그 안에서는 명의자순
         order = {STATUS_IN_USE: 0, STATUS_AVAILABLE: 1, STATUS_BANNED: 2, STATUS_AUTH: 3, STATUS_WITHDRAWN: 4}
         out.sort(key=lambda a: (order.get(a.status, 9), a.owner, a.login_id))
