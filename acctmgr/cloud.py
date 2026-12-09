@@ -63,6 +63,7 @@ class CloudRepository:
         self._key_change_unclear = False      # 팀 암호를 바꾸는 중 답을 못 받음 (다시 켤 때까지 또 바꾸기 금지)
         self.private_key: bytes | None = None  # 내 개인 열쇠(비공개)
         self._password: str | None = None    # 로그인 직후 개인 열쇠를 풀 때만 잠깐 기억
+        self._super_kek: tuple[str, bytes] | None = None  # 총관리자: (salt, 로그인 비밀번호로 만든 열쇠) — 팀 암호를 바꾸면 다시 잠그는 데 씀
 
     @property
     def cipher(self) -> Cipher | None:
@@ -219,6 +220,59 @@ class CloudRepository:
         key = derive_key(passphrase, info[0])
         return key if self.unlock(key) else None
 
+    # 총관리자는 팀 암호 열쇠를 로그인 비밀번호로도 잠가 서버(super_secrets)에 둔다 → 어느 PC에서든 아이디·비밀번호만으로 열림
+    def take_login_password(self) -> str | None:
+        """로그인할 때 입력한 비밀번호를 한 번만 꺼내 준다 (자동 로그인이면 None)."""
+        pw, self._password = self._password, None
+        return pw
+
+    def _super_secret(self) -> dict | None:
+        rows = self._get("super_secrets", {"select": "salt,box,key_check", "user_id": f"eq.{self.user_id}"})
+        return rows[0] if rows and rows[0].get("box") else None
+
+    def has_login_unlock(self) -> bool:
+        return self._super_secret() is not None
+
+    def check_login_password(self, password: str) -> bool:
+        """지금 로그인한 사람의 비밀번호가 맞는지 서버에 물어본다 (지금 로그인 상태는 바꾸지 않음)."""
+        try:
+            r = self.http.request("POST", self.url + "/auth/v1/token?grant_type=password", headers=self._headers(),
+                                  json={"email": to_email(self.me.login), "password": password})
+        except httpx.HTTPError:
+            raise ServerUnclear("서버에 연결할 수 없어요. 인터넷 연결을 확인하세요.")
+        return r.status_code == 200 and (r.json() or {}).get("user", {}).get("id") == self.user_id
+
+    def unlock_with_login(self, password: str) -> bytes | None:
+        """로그인 비밀번호로 잠가 둔 팀 암호 열쇠로 연다. 연 열쇠를 돌려준다."""
+        row = self._super_secret()
+        if not row:
+            return None
+        kek = derive_key(password, row["salt"])
+        key = Cipher(kek).unwrap(row["box"])
+        if key and self.unlock(key):
+            self._super_kek = (row["salt"], kek)
+            return key
+        return None
+
+    def save_login_unlock(self, password: str | None = None) -> None:
+        """지금 열린 팀 암호 열쇠를 로그인 비밀번호로 잠가 서버에 둔다 (이미 같으면 그대로)."""
+        if not self.me.is_super or self.master is None:
+            return
+        row = self._super_secret()
+        if password is not None:
+            if row and row.get("key_check") == self.master_check:
+                kek = derive_key(password, row["salt"])
+                if Cipher(kek).unwrap(row["box"]) == self.master.key:
+                    self._super_kek = (row["salt"], kek)
+                    return
+            salt = new_salt()
+            self._super_kek = (salt, derive_key(password, salt))
+        if not self._super_kek:
+            return
+        salt, kek = self._super_kek
+        self._rpc("set_super_secret", {"p_salt": salt, "p_box": Cipher(kek).wrap(self.master.key),
+                                       "p_check": self.master_check})
+
     def change_team_key(self, passphrase: str, save_new_key=None) -> bytes:
         """총관리자 팀 암호를 새로 정한다 (지금 암호는 몰라도 됨: 이미 열려 있는 열쇠를 쓴다). 새 열쇠를 돌려준다.
 
@@ -267,6 +321,10 @@ class CloudRepository:
                 self._key_change_unclear = True   # 다시 켜기 전에는 또 바꾸지 못하게 (저장해 둔 새 열쇠를 덮어쓰지 않게)
                 raise KeyChangeUnclear("서버의 답을 받지 못해서 팀 암호가 바뀌었는지 확인하지 못했어요.") from e
         self.master, self.master_check = new, check
+        try:
+            self.save_login_unlock()   # 로그인 비밀번호로 잠근 사본도 새 열쇠로 (이번에 비밀번호로 로그인했을 때만 가능)
+        except RepoError as e:
+            logsetup.log.warning("총관리자 로그인 열쇠 다시 잠그기 실패: %s", e)
         return new_key_
 
     def _key_changed_to(self, check: str, tries: int = 4, wait: float = 1.5) -> bool:

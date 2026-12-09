@@ -70,6 +70,15 @@ create table if not exists public.user_secrets (
     box      text not null default ''
 );
 
+-- 총관리자: 팀 암호 열쇠를 본인 로그인 비밀번호로 잠근 것 (본인만 읽음).
+-- 그래서 총관리자는 어느 PC에서든 아이디·비밀번호만으로 열린다 (팀 암호는 이 값이 없거나 맞지 않을 때만 물어봄)
+create table if not exists public.super_secrets (
+    user_id    uuid primary key references public.profiles(id) on delete cascade,
+    salt       text not null default '',
+    box        text not null default '',
+    key_check  text not null default ''
+);
+
 -- 팀 열쇠를 각 사람의 공개 열쇠로 잠근 것 (그 사람만 풀 수 있음)
 create table if not exists public.team_keys (
     team_id     bigint not null references public.teams(id) on delete cascade,
@@ -345,6 +354,7 @@ alter table public.team_master   enable row level security;
 alter table public.team_members  enable row level security;
 alter table public.user_keys     enable row level security;
 alter table public.user_secrets  enable row level security;
+alter table public.super_secrets enable row level security;
 alter table public.team_keys     enable row level security;
 alter table public.pcs           enable row level security;
 alter table public.accounts      enable row level security;
@@ -377,6 +387,10 @@ create policy user_keys_read on public.user_keys for select to authenticated
 drop policy if exists user_secrets_read on public.user_secrets;
 create policy user_secrets_read on public.user_secrets for select to authenticated
     using (user_id = auth.uid());
+
+drop policy if exists super_secrets_read on public.super_secrets;
+create policy super_secrets_read on public.super_secrets for select to authenticated
+    using (user_id = auth.uid() and is_super());
 
 drop policy if exists team_keys_read on public.team_keys;
 create policy team_keys_read on public.team_keys for select to authenticated
@@ -1197,6 +1211,21 @@ begin
     perform _log('팀 암호 설정', '');
 end $$;
 
+-- 총관리자: 팀 암호 열쇠를 로그인 비밀번호로 잠가 저장 (지금 팀 암호의 확인값과 같을 때만)
+create or replace function public.set_super_secret(p_salt text, p_box text, p_check text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+    if not is_super() then raise exception '총관리자만 할 수 있어요.'; end if;
+    if coalesce(p_salt, '') = '' or coalesce(p_box, '') not like 'enc1:_%' then
+        raise exception '잠근 열쇠가 올바르지 않아요.';
+    end if;
+    if p_check is distinct from (select value from app_settings where key = 'key_check') then
+        raise exception '팀 암호가 그 사이에 바뀌었어요. AM을 다시 켜 주세요.';
+    end if;
+    insert into super_secrets (user_id, salt, box, key_check) values (auth.uid(), p_salt, p_box, p_check)
+    on conflict (user_id) do update set salt = excluded.salt, box = excluded.box, key_check = excluded.key_check;
+end $$;
+
 -- 팀 암호 바꾸기: 팀 열쇠는 그대로 두고, 그 열쇠를 새 암호로 다시 잠근 것(p_boxes = {팀 id: 잠근 열쇠})으로 한 번에 바꾼다.
 -- 하나라도 맞지 않으면 전부 취소된다. 계정 비밀번호와 사람들에게 넘겨준 열쇠는 건드리지 않는다.
 create or replace function public.change_team_key(p_old_check text, p_salt text, p_check text, p_boxes jsonb) returns void
@@ -1894,11 +1923,11 @@ end $$;
 -- 로그인한 사용자(authenticated)는 읽기만 가능(실제로 보이는 행은 위의 RLS가 결정), 로그인 안 한 사용자(anon)는 접근 불가.
 grant usage on schema public to authenticated;
 revoke all on public.profiles, public.teams, public.team_master, public.team_members, public.user_keys,
-              public.user_secrets, public.team_keys, public.pcs, public.accounts, public.characters,
+              public.user_secrets, public.super_secrets, public.team_keys, public.pcs, public.accounts, public.characters,
               public.assignments, public.audit_log, public.app_settings, public.character_images,
               public.agents, public.pc_creds, public.pc_commands from anon, authenticated;
 grant select on public.profiles, public.teams, public.team_master, public.team_members, public.user_keys,
-                public.user_secrets, public.team_keys, public.pcs, public.accounts, public.characters,
+                public.user_secrets, public.super_secrets, public.team_keys, public.pcs, public.accounts, public.characters,
                 public.assignments, public.audit_log, public.app_settings, public.character_images,
                 public.agents, public.pc_creds, public.pc_commands to authenticated;
 
@@ -1919,6 +1948,7 @@ grant execute on function
     public.delete_team(bigint), public.set_team_secret(bigint, text, text, text),
     public.register_key(text, text, text), public.grant_team_key(bigint, uuid, text, text),
     public.set_team_key(text, text), public.change_team_key(text, text, text, jsonb), public.set_games(bigint, jsonb),
+    public.set_super_secret(text, text, text),
     public.last_change(bigint), public.import_data(bigint, jsonb),
     public._my_agent_pc(), public._pc_team(bigint), public._can_control(bigint), public._cloud_id(text), public._cloud_name(text),
     public.agent_register(text, text, text), public.agent_sync(jsonb, jsonb), public.agent_report(bigint, text, text, text),

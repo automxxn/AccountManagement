@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QRadioButton, QVBoxLayout, QWidget,
 )
 
+from .. import logsetup
 from ..cloud import CloudRepository, KeyChangeUnclear, NeedPassword
 from ..crypto import protect_key, unprotect_key
 from ..db import Repository, RepoError
@@ -263,7 +264,8 @@ class PassphraseDialog(QDialog):
         text = ("계정 비번은 팀마다 다른 열쇠로 잠가서 클라우드에 올리고, 그 열쇠들은 이 팀 암호로 잠가 둬요.\n"
                 "팀 암호는 총관리자만 알면 돼요. 관리자와 근무자는 입력하지 않아요.\n"
                 "잃어버리면 저장된 비번을 풀 수 없으니 꼭 따로 적어두세요. (8자 이상)") if create else \
-            "총관리자 팀 암호를 입력하세요. 이 PC에서는 한 번만 입력하면 돼요."
+            ("총관리자 팀 암호를 처음 한 번만 입력하세요.\n"
+             "입력하면 다음부터는 어느 PC에서든 아이디·비밀번호만으로 들어가요.")
         hint = muted(text)
         hint.setWordWrap(True)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -324,7 +326,55 @@ def confirm_new_team_key(url: str, key: bytes) -> bool:
 
 
 def _unlock_super(repo: CloudRepository) -> bool:
-    """총관리자: 팀 암호로 모든 팀 열쇠를 연다."""
+    """총관리자: 모든 팀 열쇠를 연다. 아이디·비밀번호로 로그인했으면 그 비밀번호로 열리고,
+    팀 암호는 처음 한 번(로그인 비밀번호로 잠근 사본이 아직 없을 때)만 물어본다."""
+    pw = repo.take_login_password()
+    ok = _open_super_key(repo, pw)
+    if ok and not pw and not repo.has_login_unlock():
+        pw = _ask_login_password_once(repo)
+    if ok and pw:
+        try:
+            repo.save_login_unlock(pw)   # 다음부터 어느 PC에서든 아이디·비밀번호만으로 열리게
+        except RepoError as e:
+            logsetup.log.warning("총관리자 로그인 열쇠 저장 실패: %s", e)
+    return ok
+
+
+def _ask_login_password_once(repo: CloudRepository) -> str | None:
+    """자동 로그인이라 비밀번호를 모를 때 한 번만: 로그인 비밀번호를 받아 다른 PC에서도 팀 암호 없이 열리게 한다.
+    취소하면 이 PC에서는 다시 묻지 않는다 (나중에 비밀번호로 로그인하면 그때 저장됨)."""
+    s = settings()
+    skip_key = "super_pw_ask_skipped/" + repo.url
+    if s.value(skip_key, False, type=bool):
+        return None
+    while True:
+        dlg = QDialog()
+        dlg.setWindowTitle("로그인 비밀번호 확인")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("다른 PC에서도 <b>팀 암호 없이 아이디·비밀번호만으로</b> 들어갈 수 있게,<br>"
+                             "총관리자 로그인 비밀번호를 한 번만 입력해 주세요."))
+        edit = QLineEdit()
+        edit.setEchoMode(QLineEdit.Password)
+        edit.setPlaceholderText("로그인 비밀번호")
+        lay.addWidget(edit)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Cancel).setText("나중에")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if not dlg.exec() or not edit.text():
+            s.setValue(skip_key, True)
+            return None
+        try:
+            if repo.check_login_password(edit.text()):
+                return edit.text()
+        except RepoError as e:
+            QMessageBox.warning(None, "로그인 비밀번호", str(e))
+            return None
+        QMessageBox.warning(None, "로그인 비밀번호", "비밀번호가 맞지 않아요.")
+
+
+def _open_super_key(repo: CloudRepository, pw: str | None) -> bool:
     s = settings()
     store_key = "team_key/" + repo.url
     info = repo.team_key_info()
@@ -338,11 +388,27 @@ def _unlock_super(repo: CloudRepository) -> bool:
     key = _read_key(store_key)
     if key and repo.unlock(key):
         return True
+    # 로그인 비밀번호로 잠가 둔 사본으로 연다 (다른 PC, 서버 주소가 바뀐 경우 등)
+    if pw:
+        key = repo.unlock_with_login(pw)
+        if key:
+            s.setValue(store_key, protect_key(key))
+            return True
     # 팀 암호를 바꾸다가 답을 못 받고 꺼졌지만 서버에서는 바뀐 경우: 그때 저장해 둔 새 열쇠로 연다
     new = _read_key("team_key_new/" + repo.url)
     if new and repo.unlock(new):
         confirm_new_team_key(repo.url, new)
         return True
+    # 서버 주소가 바뀐 경우: 이 PC에 예전 주소로 저장해 둔 열쇠로 연다
+    for name in s.allKeys():
+        if name.startswith("team_key/") and name != store_key:
+            key = _read_key(name)
+            if key and repo.unlock(key):
+                s.setValue(store_key, protect_key(key))
+                return True
+    # 자동 로그인이라 비밀번호를 모르면: 팀 암호 대신 비밀번호로 다시 로그인하게 한다
+    if not pw and repo.has_login_unlock():
+        raise NeedPassword("이 PC에서는 처음이라 비밀번호로 한 번 로그인해야 해요.")
     while True:
         dlg = PassphraseDialog(create=False)
         if not dlg.exec():
