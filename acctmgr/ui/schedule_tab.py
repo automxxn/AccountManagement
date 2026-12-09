@@ -29,7 +29,8 @@ from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard
-from .schedlines import best_sessions, card_key, pc_lines
+from .schedlines import best_sessions, card_key, late_counts, pc_lines
+from .tasks import TaskPanel
 from .common import (
     FlowLayout, StatCard, T, block, button, group, muted, page_header, px, style_table, wheel_only_when_focused,
 )
@@ -167,13 +168,25 @@ class ScheduleTab(QWidget):
         lay.setContentsMargins(28, 24, 28, 20)
         lay.setSpacing(12)
         lay.addWidget(page_header("시간표", "고정 시간표에 파티를 맞춘 오늘 일정과 시간표 짜기 (시각은 모두 한국 시간)"))
+        # 왼쪽: 메뉴(칩) + 고른 화면 / 오른쪽: 처리할 일 (기존 관제탑처럼)
+        body = QHBoxLayout()
+        body.setSpacing(px(14))
+        left = QVBoxLayout()
+        left.setSpacing(10)
+        top = QHBoxLayout()
+        top.setSpacing(8)
         bar, self.view_group = chip_bar(["오늘 일정", "PC 현황판", "파티", "시간표 짜기"], self._switch)
-        lay.addWidget(bar)
+        top.addWidget(bar, 1)
+        self.task_btn = button("처리할 일", "chip")
+        self.task_btn.setCheckable(True)
+        self.task_btn.setToolTip("오른쪽 '처리할 일' 칸 보이기 · 숨기기 (이 PC에 기억해요)")
+        top.addWidget(self.task_btn)
+        left.addLayout(top)
         self.empty_hint = QLabel("아직 이 팀 시간표가 없어요. 관리자가 시간표를 넣으면 여기에 보여요.")
         self.empty_hint.setObjectName("hintBox")
         self.empty_hint.setWordWrap(True)
         self.empty_hint.setVisible(False)
-        lay.addWidget(self.empty_hint)
+        left.addWidget(self.empty_hint)
         self.stack = QStackedWidget()
         self.today = TodayView(self)
         self.board = BoardView(self)
@@ -182,7 +195,22 @@ class ScheduleTab(QWidget):
         self.views = (self.today, self.board, self.party, self.gen)
         for v in self.views:
             self.stack.addWidget(v)
-        lay.addWidget(self.stack, 1)
+        left.addWidget(self.stack, 1)
+        body.addLayout(left, 1)
+        self.tasks = TaskPanel(self)
+        self.tasks.setFixedWidth(px(410))
+        body.addWidget(self.tasks)
+        lay.addLayout(body, 1)
+        opened = _sheet.settings().value("task_panel_open", "1") != "0"
+        self.task_btn.setChecked(opened)
+        self.tasks.setVisible(opened)
+        self.task_btn.toggled.connect(self._task_toggled)
+
+    def _task_toggled(self, on: bool) -> None:
+        _sheet.settings().setValue("task_panel_open", "1" if on else "0")
+        self.tasks.setVisible(on)
+        if on:
+            self.tasks.refresh()
 
     # ----- 메인 창과 약속한 것: fetch(뒤에서 읽기) → show_data(그리기), restyle
     @property
@@ -196,7 +224,12 @@ class ScheduleTab(QWidget):
         except RepoError as e:
             logsetup.log.warning("시간표 현황판: 계정 읽기 실패: %s", e)
             accs = {}
-        return (self.repo.load_schedule(), {p.no: p.name for p in pcs}, pcs, accs) + BoardView.fetch_live(self.repo)
+        try:
+            checks = self.repo.load_schedule_checks()
+        except (AttributeError, RepoError) as e:
+            logsetup.log.warning("처리 체크 읽기 실패: %s", e)
+            checks = None
+        return (self.repo.load_schedule(), {p.no: p.name for p in pcs}, pcs, accs) + BoardView.fetch_live(self.repo) + (checks,)
 
     def refresh(self) -> None:
         self.show_data(self.fetch())
@@ -208,14 +241,20 @@ class ScheduleTab(QWidget):
                             seed_nums=[str(n) for n in self.pcs])
         self.empty_hint.setVisible(not (d.get("sched") or {}))
         if len(data) > 2:
-            self.board.set_data(*data[2:])
+            self.board.set_data(*data[2:6])
+            if data[6] is not None:
+                self.tasks.checks = dict(data[6])
         for v in self.views:
             v.refresh()
+        self.tasks.refresh()
 
     def restyle(self) -> None:
         if self.S is not None:
             for v in self.views:
                 v.refresh()
+            self.tasks.setFixedWidth(px(410))
+            self.tasks._sig = None
+            self.tasks.refresh()
 
     def _switch(self) -> None:
         self.stack.setCurrentIndex(self.view_group.checkedId())
@@ -374,7 +413,7 @@ class BoardView(QWidget):
     """PC 현황판: 컴퓨터마다 카드 (자리 캐릭터 + 오늘 시간표). PC 조종 현황판과 같은 카드, 여기서는 보기만.
     시간표상 지금 접속할 시간이면 초록 카드, 아니면 어둡게. 20초마다 다시 그린다 (실행기 상태는 아래 상세에만)."""
 
-    STATUS = [None, "on", "off"]
+    STATUS = [None, "on", "off", "late"]
 
     def __init__(self, tab: ScheduleTab):
         super().__init__()
@@ -391,6 +430,7 @@ class BoardView(QWidget):
         self.best: dict = {}
         self.now_ms = 0
         self.groups = ("A", "B")
+        self.late: dict = {}
         self._ticking = False
 
         lay = QVBoxLayout(self)
@@ -402,7 +442,7 @@ class BoardView(QWidget):
         self.grp.addItems(["A·B군", "A군", "B군"])
         self.grp.currentIndexChanged.connect(self.refresh)
         wheel_only_when_focused(self.grp)
-        stat_bar, self.status_group = chip_bar(["전체", "접속할 시간", "접속할 시간 아님"], self.refresh)
+        stat_bar, self.status_group = chip_bar(["전체", "접속할 시간", "접속할 시간 아님", "처리 지연"], self.refresh)
         self.cols = QComboBox()
         self.cols.addItem("자동", 0)
         for n in range(2, 11):
@@ -480,7 +520,11 @@ class BoardView(QWidget):
 
     # ----- PcBoard가 부르는 것
     def sched_lines(self, pc) -> list[tuple]:
-        return pc_lines(self.tab.S, self.best, pc.no, self.now_ms, self.groups)
+        lines = pc_lines(self.tab.S, self.best, pc.no, self.now_ms, self.groups)
+        n = self.late.get(pc.no, 0)
+        if n:
+            lines = [("late", f"● 처리 지연 {n}건", "지난 6시간 안의 접속·종료 중 아직 [처리] 안 한 것 (오른쪽 처리할 일)")] + lines
+        return lines
 
     def _card_check(self, _pc_id, _on) -> None:
         pass
@@ -507,25 +551,28 @@ class BoardView(QWidget):
             return
         self.now_ms = E.kst_now_ms()
         self.best = best_sessions(S, self.now_ms)
+        self.late = late_counts(S, self.tab.tasks.checks, self.now_ms)
         self.groups = [("A", "B"), ("A",), ("B",)][max(0, self.grp.currentIndex())]
         want = self.STATUS[max(0, self.status_group.checkedId())]
-        counts = {"on": 0, "off": 0, "excluded": 0}     # 컴퓨터(카드) 수
+        counts = {"on": 0, "off": 0, "excluded": 0, "late": 0}     # 컴퓨터(카드) 수
         shown = []
         for pc in sorted(self.pcs, key=lambda p: p.no):
-            lines = self.sched_lines(pc)
-            ck = card_key(lines)
+            ck = card_key([x for x in self.sched_lines(pc) if x[0] != "late"])
             if self.groups != ("A", "B") and ck in ("excluded", ""):
                 continue      # A군·B군만 볼 때 그 군이 없는 컴퓨터는 뺌
             kind = "on" if ck == "on" else "excluded" if ck == "excluded" else "off"
             counts[kind] += 1
-            if want is None or want == kind or (want == "off" and kind == "excluded"):
+            late = self.late.get(pc.no, 0) > 0
+            counts["late"] += late
+            if want is None or want == kind or (want == "off" and kind == "excluded") or (want == "late" and late):
                 shown.append(pc)
         self.board.render(shown)
         dot = lambda key, sym, text, k: f"<span style='color:{T(key)}'>{sym}</span> {text} <b>{counts[k]}</b>"
         self.legend.setText("&nbsp;&nbsp;&nbsp;".join([
             dot("success", "●", "접속할 시간", "on"), dot("muted", "○", "아님", "off"), dot("faint", "·", "시간표 제외", "excluded"),
+            dot("warn", "●", "처리 지연", "late"),
         ]) + f"&nbsp;&nbsp;&nbsp;<span style='color:{T('muted')}'>· 지금 {hm_of(self.now_ms)} (한국 시간) · "
-            "초록 카드 = 내 시간표상 지금 접속할 시간, 어두운 카드 = 아님 (○ 시각은 다음 접속)</span>")
+            "초록 = 접속할 시간 · 어둡게 = 아님 · 주황 = 처리 지연</span>")
         self._show_detail()
 
     def _show_detail(self) -> None:

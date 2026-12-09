@@ -649,6 +649,16 @@ class CloudRepository:
     def set_schedule_part(self, field: str, value, note: str = "") -> None:
         self._rpc("schedule_set", {"p_team": self.team_id, "p_field": field, "p": value, "p_note": note or ""})
 
+    # 처리할 일: 처리 체크 {키: {by, at, tm}} (기존 관제탑과 같은 키)
+    def load_schedule_checks(self) -> dict:
+        if self.team_id is None:
+            return {}
+        rows = self._get("team_schedule_checks", {"select": "k,by_name,at,tm", "team_id": f"eq.{self.team_id}"})
+        return {r["k"]: {"by": r.get("by_name") or "", "at": r.get("at") or "", "tm": r.get("tm") or ""} for r in rows}
+
+    def set_schedule_check(self, key: str, done: bool, tm: str = "") -> None:
+        self._rpc("schedule_check", {"p_team": self.team_id, "p_key": key, "p_done": bool(done), "p_tm": tm or ""})
+
     def last_change(self) -> int:
         if self.team_id is None:
             return 0

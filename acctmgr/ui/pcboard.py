@@ -599,7 +599,7 @@ class PcBoard(QScrollArea):
             if self.mode == "schedule":
                 # 시간표 화면: 시간표상 지금 접속할 시간이면 초록 카드, 아니면 어둡게
                 sk = card_key(lines)
-                dim = sk != "on"
+                dim = sk not in ("on", "late")     # 처리 지연이 있으면 어둡게 하지 않고 주황 테두리
                 _repolish(card, off=dim, sched=sk)
                 card.set_faded(dim)
             else:

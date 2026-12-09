@@ -588,6 +588,18 @@ class Repository:
             self._put_json("schedule", s)
             self._log({"parties": "파티 변경", "settings": "시간표 기준 변경"}.get(field, "시간표 사용 체크 변경"), note)
 
+    def load_schedule_checks(self) -> dict:
+        return self._setting_json("schedule_checks", {})
+
+    def set_schedule_check(self, key: str, done: bool, tm: str = "") -> None:
+        with self.conn:
+            c = self._setting_json("schedule_checks", {})
+            if done:
+                c[key] = {"by": self.actor, "at": _now()[:19].replace(" ", "T"), "tm": (tm or "")[:16]}
+            else:
+                c.pop(key, None)
+            self._put_json("schedule_checks", c)
+
     def list_workers(self) -> list[Profile]:
         return []
 

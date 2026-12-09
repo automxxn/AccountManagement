@@ -8,7 +8,7 @@ from __future__ import annotations
 from .. import schedule as E
 
 LABEL = {"on": "접속할 시간", "wait": "다음 접속", "done": "오늘 끝남"}
-COLOR = {"on": "success", "wait": "muted", "done": "faint", "none": "faint", "excluded": "faint"}
+COLOR = {"late": "warn", "on": "success", "wait": "muted", "done": "faint", "none": "faint", "excluded": "faint"}
 
 
 def _hm(ms: int) -> str:
@@ -78,7 +78,88 @@ def pc_lines(S, best: dict, no: int, now_ms: int, groups=("A", "B")) -> list[tup
 def card_key(lines: list[tuple]) -> str:
     """카드 전체: 한 군이라도 접속할 시간이면 on, 아니면 그다음 것."""
     keys = {k for k, _t, _tip in lines}
-    for k in ("on", "wait", "done", "none", "excluded"):
+    for k in ("late", "on", "wait", "done", "none", "excluded"):
         if k in keys:
             return k
     return ""
+
+
+# ================================================================ 처리할 일 (기존 관제탑의 '처리할 일 · 지연'을 옮김)
+LATE_WINDOW = 6 * E.PT_H       # 지난 일정 중 이 시간 안의 것만 '처리 지연'으로 봄
+DAY_AHEAD = 24 * E.PT_H        # 다음 일정은 24시간 안
+
+
+def check_key(ds: str, acct: int, grp: str, typ: str) -> str:
+    """관제탑과 같은 키: A군 '날짜|7|in', B군 '날짜|7_B|out'"""
+    ak = str(int(acct)) if grp in ("", "A") else f"{int(acct)}_{grp}"
+    return f"{ds}|{ak}|{typ}"
+
+
+def chk_stale(info: dict, tm_ms: int) -> bool:
+    """처리한 뒤에 그 일정 시각이 크게 바뀌었으면(파티 수정·시간표 다시 짜기) 예전 체크를 새 일정에 쓰지 않음.
+    새 체크(tm 있음): 일정 시각과 60분 넘게 다르면 다른 일정. 예전 체크: 일정보다 6시간 넘게 먼저 처리했으면 다른 일정."""
+    if not info or not tm_ms:
+        return False
+    if info.get("tm"):
+        x = E.abs_ms(info["tm"])
+        return x == x and abs(x - tm_ms) > 60 * E.PT_M
+    if info.get("at"):
+        x = E.abs_ms(str(info["at"])[:16])
+        return x == x and x < tm_ms - 6 * E.PT_H
+    return False
+
+
+def check_info(checks: dict, ev: dict) -> dict | None:
+    info = checks.get(ev["key"])
+    return None if (info is None or chk_stale(info, ev["time"])) else info
+
+
+def all_events(S, now_ms: int) -> list[dict]:
+    """어제·오늘·내일 시간표의 접속·종료를 하나씩 (사용 중인 A·B 모두). 시각 순."""
+    if S is None:
+        return []
+    today = E.fmt_date(now_ms)
+    t0 = E.day_ms(today)
+    dates = (E.fmt_date(t0 - E.DAY_MS), today, E.fmt_date(t0 + E.DAY_MS))
+    ev = []
+    for a in S.all_nums():
+        for g in ("A", "B"):
+            if not S.is_used(a, g):
+                continue
+            for rec in S.sched_list(a, g):
+                ds = rec["d"]
+                if ds not in dates:
+                    continue
+                s, e = E.session_for(rec, ds)
+                ck = rec.get("_ck") or ds
+                party = (rec.get("_pt") or {}).get("name") or ""
+                for typ, t in (("in", s), ("out", e)):
+                    ev.append({"acct": int(a), "grp": g, "type": typ, "time": t, "ds": ck, "party": party,
+                               "key": check_key(ck, a, g, typ)})
+    ev.sort(key=lambda x: (x["time"], x["acct"], x["grp"]))
+    return ev
+
+
+def late_counts(S, checks: dict, now_ms: int, events: list | None = None) -> dict:
+    """{번호: 처리 안 한 지난 일정 수 (6시간 안)}"""
+    out: dict = {}
+    for e in (events if events is not None else all_events(S, now_ms)):
+        if e["time"] < now_ms and now_ms - e["time"] <= LATE_WINDOW and not check_info(checks, e):
+            out[e["acct"]] = out.get(e["acct"], 0) + 1
+    return out
+
+
+def diff_tag(at: str, planned_ms: int) -> tuple[str, str]:
+    """처리 시각 vs 예정 시각 → ('+5분 지연', 'warn') / ('-3분 조기', 'accent_text') / ('정시', 'success')"""
+    x = E.abs_ms(str(at)[:16]) if at else float("nan")
+    if x != x:
+        return "", ""
+    m = round((x - planned_ms) / E.PT_M)
+
+    def hm(v):
+        return f"{v // 60}시간" + (f"{v % 60}분" if v % 60 else "") if v >= 60 else f"{v}분"
+    if m >= 1:
+        return f"+{hm(m)} 지연", "warn"
+    if m <= -1:
+        return f"-{hm(-m)} 조기", "accent_text"
+    return "정시", "success"

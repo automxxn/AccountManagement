@@ -20,7 +20,7 @@ THEMES = {
         "accent": "#2563EB", "accent_hover": "#1D4ED8", "accent_text": "#0A45C2", "accent_soft": "#E8F0FE",
         "accent_soft2": "#F5F9FF", "accent_line": "#93B4F8", "disabled_accent": "#A9C0F5",
         "danger": "#B42318", "danger_soft": "#FEF3F2", "danger_line": "#F5B5B0",
-        "success": "#1A7F37", "chip_on_bg": "#1F2328", "chip_on_fg": "#FFFFFF",
+        "success": "#1A7F37", "warn": "#B54708", "warn_soft": "#FFF4E5", "chip_on_bg": "#1F2328", "chip_on_fg": "#FFFFFF",
         "slot_empty": "#F9FAFB", "slot_empty_line": "#C4C9D1", "slot_locked": "#F3F4F6", "slotno_bg": "#EEF0F3",
         "scroll": "#C9CDD4", "scroll_hover": "#A9AFB8", "alt_row": "#FAFBFC", "header": "#F7F8FA",
         "header_ink": "#4B5563", "selection": "#C9DAFB",
@@ -37,7 +37,7 @@ THEMES = {
         "accent": "#3B82F6", "accent_hover": "#2563EB", "accent_text": "#6CC4FF", "accent_soft": "#1E2B45",
         "accent_soft2": "#1B2436", "accent_line": "#3B5A92", "disabled_accent": "#2C3E63",
         "danger": "#F87171", "danger_soft": "#3A1F22", "danger_line": "#7F3A3A",
-        "success": "#4ADE80", "chip_on_bg": "#D3D7DD", "chip_on_fg": "#15171B",
+        "success": "#4ADE80", "warn": "#FDB022", "warn_soft": "#2B2519", "chip_on_bg": "#D3D7DD", "chip_on_fg": "#15171B",
         "slot_empty": "#1A1D22", "slot_empty_line": "#3F4650", "slot_locked": "#22262C", "slotno_bg": "#2E333B",
         "scroll": "#3A404A", "scroll_hover": "#4C535E", "alt_row": "#22252B", "header": "#23272E",
         "header_ink": "#B4BBC4", "selection": "#2C4A80",
@@ -281,6 +281,12 @@ QFrame#pcCard[current="true"] {{ border-color: {c['accent_line']}; }}
 QFrame#pcCard[sched="wait"], QFrame#pcCard[sched="done"], QFrame#pcCard[sched="none"],
 QFrame#pcCard[sched="excluded"] {{ border: 2px solid {c['line']}; }}
 QFrame#pcCard[sched="on"] {{ border: 2px solid {c['success']}; }}
+QFrame#pcCard[sched="late"] {{ border: 2px solid {c['warn']}; }}
+QFrame#taskPanel {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 12px; }}
+QLabel#taskTitle {{ font-size: {p(16)}px; font-weight: bold; }}
+QFrame#taskRow {{ border: none; border-bottom: 1px solid {c['grid']}; border-radius: 0; }}
+QFrame#taskRow[late="true"] {{ background: {c['warn_soft']}; border-radius: 6px; }}
+QPushButton#taskBtn {{ padding: 3px 10px; font-size: {p(12)}px; }}
 QFrame#pcCard[off="true"] QLabel#cardName {{ color: {c['muted']}; }}
 QFrame#pcCard[checked="true"] {{ border-color: {c['accent']}; background: {c['accent_soft']}; }}
 QLabel#cardSched {{ font-size: {p(12)}px; }}
