@@ -18,6 +18,7 @@ from .schedlines import COLOR, card_key
 
 CARD_W = 200   # 가로 '자동'일 때 카드 하나의 대략 폭 (화면 배율 반영 전)
 SLOT_IMG = 44  # 자리 이미지 한 변 (화면 배율 반영 전)
+SLOT_ROWS = 4  # 카드마다 자리 칸을 이만큼은 미리 잡아 둠 (계정 수가 달라도 카드 크기·위치가 같게, 더 많으면 늘어남)
 
 
 class ElidedLabel(QLabel):
@@ -187,12 +188,18 @@ class Portrait(QWidget):
         p.end()
 
 
+def slot_h() -> int:
+    """자리 한 줄 높이 (이미지 + 위아래 여백 + 테두리)"""
+    return px(SLOT_IMG) + px(6) + 2
+
+
 class SlotTile(QFrame):
     """자리 하나 (한 줄): 왼쪽 작은 이미지 + 오른쪽 [용도] 대표 캐릭터 닉네임 / 레벨·직업(또는 정지)."""
 
     def __init__(self, card: "PcCard", slot: int):
         super().__init__()
         self.setObjectName("cardSlot")
+        self.setFixedHeight(slot_h())
         h = QHBoxLayout(self)
         h.setContentsMargins(px(3), px(3), px(6), px(3))
         h.setSpacing(px(7))
@@ -283,12 +290,16 @@ class PcCard(QFrame):
         self.state = ElidedLabel()
         v.addWidget(self.state)
 
-        self.slot_box = QVBoxLayout()       # 자리 수만큼 한 줄씩 (작은 이미지 + 글)
+        slot_area = QWidget()               # 자리 수만큼 한 줄씩 (작은 이미지 + 글). 4줄은 늘 잡아 둠
+        self.slot_box = QVBoxLayout(slot_area)
+        self.slot_box.setContentsMargins(0, 0, 0, 0)
         self.slot_box.setSpacing(px(4))
+        self.slot_box.setAlignment(Qt.AlignTop)
+        slot_area.setMinimumHeight(SLOT_ROWS * slot_h() + (SLOT_ROWS - 1) * px(4))
         self.tiles: list[SlotTile] = []
-        v.addLayout(self.slot_box)
+        v.addWidget(slot_area)
 
-        self.sched_box = QVBoxLayout()      # 오늘 시간표: 군마다 한 줄 (A ● 접속중 04:38~15:37)
+        self.sched_box = QVBoxLayout()      # 오늘 시간표: 군마다 한 줄 (A ● 08:36~19:38)
         self.sched_box.setSpacing(px(1))
         self.sched_labels: list[ElidedLabel] = []
         v.addLayout(self.sched_box)
@@ -317,15 +328,21 @@ class PcCard(QFrame):
         else:
             self.setGraphicsEffect(None)
 
-    def set_sched(self, lines: list[tuple]) -> None:
-        """오늘 시간표 줄 [(key, 글, 툴팁)]"""
-        while len(self.sched_labels) < len(lines):
+    def set_sched(self, lines: list[tuple], rows: int = 0) -> None:
+        """오늘 시간표 줄 [(key, 글, 툴팁)]. rows = 모든 카드가 같은 높이가 되게 잡아 둘 줄 수"""
+        rows = max(rows, len(lines))
+        while len(self.sched_labels) < rows:
             lab = ElidedLabel("", "cardSched")
             self.sched_labels.append(lab)
             self.sched_box.addWidget(lab)
         for i, lab in enumerate(self.sched_labels):
-            if i >= len(lines):
+            if i >= rows:
                 lab.hide()
+                continue
+            if i >= len(lines):            # 빈 줄 (자리만)
+                lab.setText(" ")
+                lab.setToolTip("")
+                lab.show()
                 continue
             key, text, tip = lines[i]
             lab.setText(text)
@@ -538,6 +555,8 @@ class PcBoard(QScrollArea):
         counts = {"on": 0, "busy": 0, "off": 0, "none": 0}
         mine = getattr(tab.repo, "team_id", None)
         lines_of = getattr(tab, "sched_lines", None)
+        all_lines = {pc.id: lines_of(pc) for pc in pcs} if lines_of else {}
+        sched_rows = max((len(x) for x in all_lines.values()), default=0)
         for pc in pcs:
             card = self.cards[pc.id]
             card.no.setText(f"{pc.no:02d}" if isinstance(pc.no, int) else str(pc.no))
@@ -575,8 +594,8 @@ class PcBoard(QScrollArea):
             card.state.setText(text)
             card.state.setToolTip(tip)
             _color(card.state, color, bold=True)
-            lines = lines_of(pc) if lines_of else []
-            card.set_sched(lines)
+            lines = all_lines.get(pc.id, [])
+            card.set_sched(lines, sched_rows)
             if self.mode == "schedule":
                 # 시간표 화면: 시간표상 지금 접속할 시간이면 초록 카드, 아니면 어둡게
                 sk = card_key(lines)
