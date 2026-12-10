@@ -163,3 +163,92 @@ def diff_tag(at: str, planned_ms: int) -> tuple[str, str]:
     if m <= -1:
         return f"-{hm(-m)} 조기", "accent_text"
     return "정시", "success"
+
+
+# ================================================================ 다 꺼졌을 때: 고른 시각부터 무엇을 어떤 순서로 켤지
+CATCH_ORDERS = ("원래 접속 시각순", "남은 시간 많은 순", "번호순")
+
+
+def catchup_plan(S, t_ms: int, skip_ms: float, gap_ms: float, ahead_ms: float, order: int = 0) -> dict:
+    """모든 PC가 꺼져 있다고 보고, 고른 시각 t부터 할 일.
+    - 그 시각에 접속해 있어야 하는 세션: 켤 차례(t부터 gap 간격, 예정 접속 시각과는 gap만큼 비켜서)에
+      남은 시간이 skip 이상이면 '켜기', 아니면 '건너뜀'(종료는 시간표 그대로라 켜 봐야 금방 꺼야 해서).
+    - 같은 번호의 A·B가 둘 다 접속 시간이면 남은 시간이 긴 쪽만 (한 PC에 하나만 켤 수 있음).
+    - 같은 파티는 붙여서 켬 (첫 멤버 차례에 나머지가 바로 뒤따라감).
+    - t 뒤 ahead 안에 시간표대로 접속할 것은 '예정'.
+    반환 {"now": [...], "skip": [...], "plan": [...], "steps": [...]} — steps = now + plan 시각순."""
+    if S is None:
+        return {"now": [], "skip": [], "plan": [], "steps": []}
+    d0 = E.fmt_date(t_ms)
+    t0 = E.day_ms(d0)
+    rows, seen = [], set()
+    for ds in (d0, E.fmt_date(t0 + E.DAY_MS), E.fmt_date(t0 + 2 * E.DAY_MS)):
+        for r in S.today(ds, t_ms):
+            k = (int(r["acct"]), r["grp"], r["start"])
+            if k not in seen:
+                seen.add(k)
+                rows.append(r)
+    by_key: dict = {}
+    for r in rows:
+        by_key.setdefault((int(r["acct"]), r["grp"]), []).append(r)
+    for lst in by_key.values():
+        lst.sort(key=lambda r: r["start"])
+
+    def next_of(a, g, after):
+        for r in by_key.get((a, g), []):
+            if r["start"] > after:
+                return r
+        return None
+
+    active = [r for r in rows if r["start"] <= t_ms < r["end"]]
+    skip: list = []
+    best: dict = {}
+    for r in active:
+        a = int(r["acct"])
+        if a not in best or r["end"] > best[a]["end"]:
+            if a in best:
+                skip.append(dict(best[a], why="pc"))
+            best[a] = r
+        else:
+            skip.append(dict(r, why="pc"))
+    cand = list(best.values())
+    if order == 1:
+        cand.sort(key=lambda r: (-r["end"], r["start"], int(r["acct"]), r["grp"]))
+    elif order == 2:
+        cand.sort(key=lambda r: (int(r["acct"]), r["grp"]))
+    else:
+        cand.sort(key=lambda r: (r["start"], int(r["acct"]), r["grp"]))
+    # 파티 붙이기
+    grouped, done = [], set()
+    for r in cand:
+        if id(r) in done:
+            continue
+        mates = [r] + ([x for x in cand if x is not r and r["party"] and x["party"] == r["party"]])
+        for x in mates:
+            if id(x) not in done:
+                done.add(id(x))
+                grouped.append(x)
+    plan = [dict(r, at=r["start"]) for r in rows if t_ms < r["start"] <= t_ms + ahead_ms]
+    plan.sort(key=lambda r: (r["start"], int(r["acct"]), r["grp"]))
+    fixed = [p["start"] for p in plan]
+    now, cur = [], t_ms
+    for r in grouped:
+        at = cur
+        moved = True
+        while moved:
+            moved = False
+            for p in fixed:
+                if abs(p - at) < gap_ms:
+                    at = p + gap_ms
+                    moved = True
+        if r["end"] - at < skip_ms:
+            skip.append(dict(r, why="short", at=at))
+            continue
+        now.append(dict(r, at=at))
+        cur = at + gap_ms
+    for x in skip:
+        x["next"] = next_of(int(x["acct"]), x["grp"], x["end"] - 1)
+    skip.sort(key=lambda r: (int(r["acct"]), r["grp"]))
+    steps = sorted([dict(x, kind="now") for x in now] + [dict(x, kind="plan") for x in plan],
+                   key=lambda x: (x["at"], 0 if x["kind"] == "plan" else 1))
+    return {"now": now, "skip": skip, "plan": plan, "steps": steps}

@@ -29,7 +29,7 @@ from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
 from .pcboard import PcBoard, pc_tab_allowed
-from .schedlines import best_sessions, card_key, late_counts, pc_lines
+from .schedlines import CATCH_ORDERS, best_sessions, card_key, catchup_plan, late_counts, pc_lines
 from .schedviews import PatternView, WeekView
 from .tasks import TaskPanel
 from .common import (
@@ -40,6 +40,7 @@ DAY = E.DAY_MS
 H = E.PT_H
 M = E.PT_M
 STATUS_TEXT = {"wait": "대기", "on": "🟢 접속중", "done": "종료"}
+TODAY_SORTS = ["번호순", "접속 시각순", "종료 시각순", "남은 시간순", "상태순 (접속중 먼저)", "가동 시간 긴 순", "파티끼리"]
 EXCLUDED = "⏸️ 시간표 제외"
 SETTING_KEYS = ("opMin", "opMax", "restOn", "restMin", "restMax", "swOn", "swMin", "swMax", "spMin",
                 "traitOn", "ovOn", "ovPct", "irOn", "irPct")
@@ -338,14 +339,23 @@ class TodayView(QWidget):
                             button("▶", "zoom", lambda: self._move(1), "하루 뒤"),
                             button("오늘", "", lambda: self.date.setDate(kst_qdate()), "오늘(한국 시간)로")))
         self.sort = QComboBox()
-        self.sort.addItems(["번호순", "접속 시각순", "종료 시각순"])
-        self.sort.currentIndexChanged.connect(self.refresh)
+        self.sort.addItems(TODAY_SORTS)
+        self.sort.setToolTip("남은 시간순 = 곧 접속·종료할 것부터 (끝난 세션은 맨 뒤)\n"
+                             "상태순 = 접속중 → 대기 → 종료, 그 안에서는 남은 시간순\n고른 정렬은 이 PC에 기억해요")
+        try:
+            self.sort.setCurrentIndex(min(len(TODAY_SORTS) - 1, max(0, int(_sheet.settings().value("today_sort", 0)))))
+        except (TypeError, ValueError):
+            pass
+        self.sort.currentIndexChanged.connect(self._sort_changed)
         self.grp = QComboBox()
         self.grp.addItems(["A·B군", "A군", "B군"])
         self.grp.currentIndexChanged.connect(self.refresh)
         row.addWidget(group("정렬", self.sort, "군", self.grp))
         stat_bar, self.status_group = chip_bar(["전체", "접속중", "대기", "종료"], self.refresh)
         row.addWidget(stat_bar)
+        row.addWidget(button("🧭 다 꺼졌을 때 할 일", "", self._catchup,
+                             "모든 PC가 꺼져 있을 때, 고른 시각부터 무엇을 어떤 순서로 켤지 알려 줘요\n"
+                             "(너무 늦은 건 건너뛰고, 아직 남은 건 차례대로 켜기)"))
         lay.addWidget(top)
         cards = QHBoxLayout()
         cards.setSpacing(10)
@@ -368,6 +378,21 @@ class TodayView(QWidget):
 
     def _move(self, n: int) -> None:
         self.date.setDate(self.date.date().addDays(n))
+
+    def _sort_changed(self, i: int) -> None:
+        _sheet.settings().setValue("today_sort", i)
+        self.refresh()
+
+    def _catchup(self) -> None:
+        if self.tab.S is None:
+            return
+        dlg = getattr(self, "_catch_dlg", None)
+        if dlg is None:
+            dlg = self._catch_dlg = CatchUpDialog(self.tab, self)
+        dlg.reset_now()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _tick(self) -> None:
         if self.isVisible() and self.tab.S is not None:
@@ -397,10 +422,22 @@ class TodayView(QWidget):
         want = [None, "on", "wait", "done"][max(0, self.status_group.checkedId())]
         shown = [r for r in rows if want is None or r["status"] == want]
         mode = self.sort.currentIndex()
+
+        def left_ms(r):     # 다음에 바뀔 때까지 (대기 → 접속까지, 접속중 → 종료까지, 종료 → 맨 뒤)
+            return r["start"] - now_ms if r["status"] == "wait" else r["end"] - now_ms if r["status"] == "on" else 10 ** 15
+        st_rank = {"on": 0, "wait": 1, "done": 2}
         if mode == 1:
             shown.sort(key=lambda r: (r["start"], r["acct"], r["grp"]))
         elif mode == 2:
             shown.sort(key=lambda r: (r["end"], r["acct"], r["grp"]))
+        elif mode == 3:
+            shown.sort(key=lambda r: (left_ms(r), r["acct"], r["grp"]))
+        elif mode == 4:
+            shown.sort(key=lambda r: (st_rank[r["status"]], left_ms(r), r["acct"], r["grp"]))
+        elif mode == 5:
+            shown.sort(key=lambda r: (-(r["end"] - r["start"]), r["acct"], r["grp"]))
+        elif mode == 6:
+            shown.sort(key=lambda r: (r["party"] == "", r["party"], r["start"], r["acct"], r["grp"]))
         lines: list = list(shown)
         if mode == 0 and want is None:
             # 번호순: 시간표에서 빠진 번호도 자리를 지켜 흐리게 (뒷번호가 앞으로 당겨지지 않게)
@@ -442,6 +479,170 @@ class TodayView(QWidget):
                     it.setForeground(QColor(muted_c))
                 t.setItem(i, c, it)
         t.resizeColumnsToContents()
+
+
+# ================================================================ 다 꺼졌을 때 할 일
+class CatchUpDialog(QDialog):
+    """모든 PC가 꺼져 있을 때, 고른 시각부터 무엇을 어떤 순서로 켤지 (보기만, 아무것도 바꾸지 않음)."""
+
+    def __init__(self, tab: ScheduleTab, parent=None):
+        super().__init__(parent)
+        self.tab = tab
+        self.setWindowTitle("다 꺼졌을 때 할 일")
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.resize(px(1080), px(720))
+        st = _sheet.settings()
+
+        def val(key, default, cast):
+            try:
+                return cast(st.value(key, default))
+            except (TypeError, ValueError):
+                return default
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        hint = QLabel("모든 PC가 꺼져 있다고 보고, 고른 시각부터 할 일을 순서대로 보여 줘요. "
+                      "그 시각에 접속해 있어야 하는 계정 중 남은 시간이 넉넉한 것만 차례대로 켜고, 너무 늦은 건 건너뛰어요. "
+                      "종료 시각은 시간표 그대로예요 (보기만 하고 시간표는 바꾸지 않아요).")
+        hint.setObjectName("hintBox")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        top = QWidget()
+        row = FlowLayout(top, spacing=8)
+        self.when = QDateTimeEdit()
+        self.when.setCalendarPopup(True)
+        self.when.setDisplayFormat("yyyy-MM-dd (ddd) HH:mm")
+        wheel_only_when_focused(self.when)
+        self.when.dateTimeChanged.connect(self.refresh)
+        row.addWidget(group("기준 시각", self.when, button("지금", "", self.reset_now, "지금(한국 시간)으로")))
+        self.skip_h = spin(0, 12, val("catch_skip_h", 3.0, float), "시간", dec=1)
+        self.skip_h.setToolTip("켤 차례가 왔을 때 종료까지 이보다 적게 남았으면 켜지 않고 건너뛰어요")
+        self.gap_m = spin(1, 30, val("catch_gap_m", 2, int), "분")
+        self.gap_m.setToolTip("한 대 켜고 다음 대를 켤 때까지 간격. 시간표대로 접속할 시각과도 이만큼 비켜요")
+        self.order = QComboBox()
+        self.order.addItems(list(CATCH_ORDERS))
+        self.order.setCurrentIndex(min(len(CATCH_ORDERS) - 1, max(0, val("catch_order", 0, int))))
+        self.order.setToolTip("원래 접속 시각순 = 원래 먼저 켜져 있어야 했던 것부터\n"
+                              "남은 시간 많은 순 = 오래 켜 둘 수 있는 것부터\n같은 파티는 어느 순서든 붙여서 켜요")
+        self.ahead_h = spin(0, 24, val("catch_ahead_h", 3, int), "시간")
+        self.ahead_h.setToolTip("기준 시각부터 이 시간 안에 시간표대로 접속할 것도 같이 보여 줘요")
+        row.addWidget(group("남은 시간이", self.skip_h, "안 되면 건너뜀"))
+        row.addWidget(group("켜는 간격", self.gap_m))
+        row.addWidget(group("순서", self.order))
+        row.addWidget(group("예정 접속도", self.ahead_h, "앞까지"))
+        for w in (self.skip_h, self.gap_m, self.ahead_h):
+            w.valueChanged.connect(self._changed)
+        self.order.currentIndexChanged.connect(self._changed)
+        lay.addWidget(top)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        f = self.summary.font()
+        f.setBold(True)
+        self.summary.setFont(f)
+        lay.addWidget(self.summary)
+        self.table = make_table(["순서", "시각", "번호", "군", "할 일", "자세히", "파티"])
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        lay.addWidget(self.table, 3)
+        self.skip_title = QLabel()
+        self.skip_title.setObjectName("muted")
+        lay.addWidget(self.skip_title)
+        self.skip_table = make_table(["번호", "군", "원래 시간", "건너뛰는 까닭", "다음 접속", "파티"])
+        self.skip_table.setSelectionMode(QAbstractItemView.NoSelection)
+        lay.addWidget(self.skip_table, 2)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.button(QDialogButtonBox.Close).setText("닫기")
+        bb.rejected.connect(self.close)
+        lay.addWidget(bb)
+
+    def reset_now(self) -> None:
+        n = E.kst_now()
+        self.when.setDateTime(QDateTime(QDate(n.year, n.month, n.day), QTime(n.hour, n.minute)))
+        self.refresh()
+
+    def _changed(self) -> None:
+        st = _sheet.settings()
+        st.setValue("catch_skip_h", self.skip_h.value())
+        st.setValue("catch_gap_m", self.gap_m.value())
+        st.setValue("catch_ahead_h", self.ahead_h.value())
+        st.setValue("catch_order", self.order.currentIndex())
+        self.refresh()
+
+    def t_ms(self) -> int:
+        return int(E.abs_ms(self.when.dateTime().toString("yyyy-MM-ddTHH:mm")))
+
+    @staticmethod
+    def _when(ms: int, base_day: str) -> str:
+        d = E.fmt_date(ms)
+        pre = "" if d == base_day else ("내일 " if d > base_day else "어제 ")
+        return pre + hm_of(ms)
+
+    def refresh(self) -> None:
+        S = self.tab.S
+        if S is None:
+            return
+        t = self.t_ms()
+        base = E.fmt_date(t)
+        gap = self.gap_m.value() * M
+        P = catchup_plan(S, t, self.skip_h.value() * H, gap, self.ahead_h.value() * H, self.order.currentIndex())
+        now, skip, plan, steps = P["now"], P["skip"], P["plan"], P["steps"]
+        parts = []
+        if now:
+            parts.append(f"지금 켤 것 {len(now)}대 ({self._when(now[0]['at'], base)} ~ {self._when(now[-1]['at'], base)}, "
+                         f"{self.gap_m.value()}분 간격)")
+        else:
+            parts.append("지금 바로 켤 것은 없어요")
+        parts.append(f"건너뜀 {len(skip)}개")
+        if self.ahead_h.value():
+            parts.append(f"그 뒤 {self.ahead_h.value()}시간 안 예정 접속 {len(plan)}개")
+        self.summary.setText(" · ".join(parts))
+        tb = self.table
+        tb.setRowCount(len(steps))
+        ok, acc, muted_c = T("success"), T("accent_text"), T("muted")
+        k = 0
+        for i, r in enumerate(steps):
+            s, e, at = r["start"], r["end"], r["at"]
+            if r["kind"] == "now":
+                k += 1
+                late = at - s
+                what, color = "▶ 지금 켜기", ok
+                detail = (f"원래 {self._when(s, base)} ({dur_text(late)} 늦음) · 종료 {self._when(e, base)} · "
+                          f"켜면 {dur_text(e - at)}")
+                no = str(k)
+            else:
+                what, color = "⏰ 시간표대로 접속", acc
+                detail = f"종료 {self._when(e, base)} ({dur_text(e - s)} 가동)"
+                no = ""
+            vals = [no, self._when(at, base), self.tab.pc_label(r["acct"]), r["grp"], what, detail,
+                    ("🤝 " + r["party"]) if r["party"] else ""]
+            for c, v in enumerate(vals):
+                it = item(v, center=c in (0, 1, 3), bold=(c == 4 and r["kind"] == "now"))
+                if c == 4:
+                    it.setForeground(QColor(color))
+                elif r["kind"] == "plan" and c not in (2, 6):
+                    it.setForeground(QColor(muted_c))
+                tb.setItem(i, c, it)
+        tb.resizeColumnsToContents()
+        self.skip_title.setText(f"✕ 건너뛰는 것 {len(skip)}개 — 켜지 말고 다음 접속 때 시간표대로 켜요" if skip
+                                else "✕ 건너뛰는 것 없음")
+        st = self.skip_table
+        st.setRowCount(len(skip))
+        warn = T("warn")
+        for i, r in enumerate(skip):
+            s, e = r["start"], r["end"]
+            if r["why"] == "pc":
+                why = "같은 PC의 다른 군이 더 오래 남아서 그쪽을 켜요"
+            else:
+                why = f"켤 차례({self._when(r['at'], base)})에 종료까지 {dur_text(max(0, e - r['at']))}밖에 안 남음"
+            nx = r.get("next")
+            nx_t = (f"{self._when(nx['start'], base)} (종료 {self._when(nx['end'], base)})" if nx else "3일 안에 없음")
+            vals = [self.tab.pc_label(r["acct"]), r["grp"], f"{self._when(s, base)} ~ {self._when(e, base)}", why, nx_t,
+                    ("🤝 " + r["party"]) if r["party"] else ""]
+            for c, v in enumerate(vals):
+                it = item(v, center=c == 1)
+                if c == 3:
+                    it.setForeground(QColor(warn))
+                st.setItem(i, c, it)
+        st.resizeColumnsToContents()
 
 
 # ================================================================ PC 현황판
