@@ -305,3 +305,186 @@ def rest_rows(S, accts: list[int], groups, w_start: int, w_end: int) -> list[dic
                 rest.append(r)
             rows.append({"acct": a, "grp": g, "seq": seq, "run": run, "rest": rest})
     return rows
+
+
+# ================================================================ 전체 모양 검사 (관제탑 v7.7 shapeAnalyze, 7항목 · 30일)
+SHAPE_DAYS = 30
+
+
+def js_fixed(x: float, n: int) -> str:
+    """JS 의 x.toFixed(n) (정확히 가운데면 올림)"""
+    from decimal import Decimal, ROUND_HALF_UP
+    return str(Decimal(x).quantize(Decimal(1).scaleb(-n), rounding=ROUND_HALF_UP))
+
+
+def _sd(arr: list) -> float:
+    m = sum(arr) / len(arr)
+    return (sum((c - m) * (c - m) for c in arr) / len(arr)) ** 0.5
+
+
+def shape_sessions(S, t0: int) -> tuple[list, dict]:
+    """(keys, {키: [(s,e)]}) — 사용 중인 번호·군의 파티 반영 세션 중 시작이 [t0, t0+30일)"""
+    keys = used_keys(S)
+    t1 = t0 + SHAPE_DAYS * DAY
+    return keys, {k: [x for x in sessions(S, a, g) if t0 <= x[0] < t1] for a, g, k in keys}
+
+
+def shape_analyze(S, t0: int) -> list[dict]:
+    """[{lvl: ok/mid, title, detail, chart}] — chart: ('bars', 값, 글, 설명, 강조) / ('dots', [(값, 설명)], 아래, 위) / None"""
+    keys, SS = shape_sessions(S, t0)
+    st = S.ST
+    sp = max(1, E._num(st.get("spMin"), 4))
+    sp = int(sp) if float(sp).is_integer() else sp
+    op_lo, op_hi = E._num(st.get("opMin"), 10) * 60, E._num(st.get("opMax"), 18) * 60
+
+    def h_tx(m):
+        return js_fixed(m / 60, 1) + "시간"
+
+    def num_tx(v):
+        v = float(v)
+        return str(int(v)) if v.is_integer() else str(v)
+    ev, per = [], []
+    for a, g, k in keys:
+        L = SS.get(k) or []
+        if not L:
+            continue
+        for s, e in L:
+            ev.append((s, a))
+            ev.append((e, a))
+        lens = [(e - s) / M for s, e in L]
+        rest = [v for v in ((L[i + 1][0] - L[i][1]) / M for i in range(len(L) - 1)) if v >= 0]
+        per.append({"k": k, "n": len(L), "lens": lens, "len": sum(lens) / len(lens),
+                    "rest": (sum(rest) / len(rest)) if rest else None})
+    ev.sort(key=lambda x: x[0])
+    near = []
+    for i in range(len(ev)):
+        d = float("inf")
+        for j in range(i - 1, -1, -1):
+            dd = (ev[i][0] - ev[j][0]) / M
+            if dd >= d:
+                break
+            if ev[j][1] != ev[i][1]:
+                d = dd
+                break
+        for j in range(i + 1, len(ev)):
+            dd = (ev[j][0] - ev[i][0]) / M
+            if dd >= d:
+                break
+            if ev[j][1] != ev[i][1]:
+                d = dd
+                break
+        if d < float("inf"):
+            near.append(d)
+    F = []
+    # ① 접속·종료끼리 간격
+    if len(near) >= 20:
+        close = sum(1 for d in near if d < sp)
+        same = sum(1 for d in near if d < 1)
+        share = close / len(near)
+        pct = js_fixed(share * 100, 1)
+        edges = sorted(x for x in set([0, 1, 5, 10, sp, 30, 60]) if x <= 60) + [float("inf")]
+        cnt, labs, tips, hot = [], [], [], []
+        for i in range(len(edges) - 1):
+            lo, hi = edges[i], edges[i + 1]
+            c = sum(1 for d in near if lo <= d < hi)
+            lb = "같은 분" if hi == 1 else (f"{num_tx(lo)}분+" if hi == float("inf") else
+                                          (f"{num_tx(lo)}분" if hi - lo == 1 else f"{num_tx(lo)}~{num_tx(hi - 1)}분"))
+            cnt.append(c)
+            labs.append(lb)
+            tips.append(f"{lb}: {c}곳 ({js_fixed(c / len(near) * 100, 1)}%)")
+            hot.append(hi <= sp)
+        span = max(1, (ev[-1][0] - ev[0][0]) / M)
+        exp_s = 1 - __import__("math").exp(-2 * sp * len(ev) / span)
+        ex = js_fixed(exp_s * 100, 0)
+        ratio = share / exp_s if exp_s > 0 else 1
+        lvl = "mid" if (ratio < 0.5 or ratio > 1.3) else "ok"
+        if ratio < 0.5:
+            dt = (f"{sp}분 안으로 붙은 곳이 {pct}%({close}곳)예요. 이 정도 개수면 아무렇게나 흩어도 약 {ex}%는 붙는데 그보다 훨씬 적어서, "
+                  f"자로 잰 듯 너무 깔끔해 보여요 → 시간표 짜기에서 [겹침 남기기]를 켜 보세요.")
+        elif ratio > 1.3:
+            dt = (f"{sp}분 안으로 붙은 곳이 {pct}%({close}곳)예요. 아무렇게나 흩었을 때(약 {ex}%)보다 많아서 한꺼번에 몰리는 모양이에요 "
+                  f"→ [겹침 남기기]를 끄거나 비율을 낮춰 보세요.")
+        else:
+            dt = f"{sp}분 안으로 붙은 곳이 {pct}%({close}곳)예요. 이 개수면 아무렇게나 흩어도 약 {ex}%는 붙어서, 자연스러운 정도예요."
+        if same:
+            dt += f" (같은 분에 겹친 곳 {same}곳)"
+        F.append({"lvl": lvl, "title": "접속·종료끼리 간격", "detail": dt, "chart": ("bars", cnt, labs, tips, hot),
+                  "note": f"보라 = 동작 사이 최소 간격({sp}분)보다 가까운 것 · 막대에 마우스를 올리면 개수"})
+    # ② 번호마다 가동·휴식 시간 차이
+    P = [p for p in per if p["n"] >= 3]
+    if len(P) >= 4:
+        lm = [p["len"] for p in P]
+        lsd, mn, mx = _sd(lm), min(lm), max(lm)
+        F.append({"lvl": "mid" if lsd < 12 else "ok", "title": "번호마다 가동 시간 차이",
+                  "detail": (f"모든 번호의 평균 가동 시간이 {h_tx(mn)}~{h_tx(mx)} 사이로 거의 같아요. 한 사람이 같은 습관으로 다 돌리는 것처럼 "
+                             f"보일 수 있어요 → [번호마다 성향]을 켜 보세요." if lsd < 12 else
+                             f"번호마다 평균 가동 시간이 {h_tx(mn)}~{h_tx(mx)} 사이로 서로 달라요. 번호마다 습관이 다른 모양이에요."),
+                  "chart": ("dots", [(p["len"], f"{key_name(p['k'])} 평균 {h_tx(p['len'])}") for p in P], op_lo, op_hi),
+                  "note": "점 하나 = 번호(군) 하나의 평균 가동 시간 · 마우스를 올리면 번호"})
+        PR = [p for p in P if p["rest"] is not None]
+        if len(PR) >= 4:
+            rm = [p["rest"] for p in PR]
+            rsd, a, b = _sd(rm), min(rm), max(rm)
+            F.append({"lvl": "mid" if rsd < 12 else "ok", "title": "번호마다 휴식 시간 차이",
+                      "detail": (f"모든 번호의 평균 휴식이 {h_tx(a)}~{h_tx(b)} 사이로 거의 같아요 → [번호마다 성향]을 켜 보세요." if rsd < 12
+                                 else f"번호마다 평균 휴식이 {h_tx(a)}~{h_tx(b)} 사이로 서로 달라요."),
+                      "chart": ("dots", [(p["rest"], f"{key_name(p['k'])} 평균 {h_tx(p['rest'])}") for p in PR], a, b),
+                      "note": "점 하나 = 번호(군) 하나의 평균 휴식(종료 → 다음 접속)"})
+    # ②-1 번호마다 리듬 · ②-2 켜는 주기
+    RH = []
+    for a, g, k in keys:
+        L = SS.get(k) or []
+        if len(L) < 5:
+            continue
+        c = [(L[i + 1][0] - L[i][0]) / M for i in range(len(L) - 1)]
+        RH.append({"k": k, "sd": _sd(c), "avg": sum(c) / len(c)})
+    if len(RH) >= 4:
+        sds = sorted(x["sd"] for x in RH)
+        med = sds[len(sds) // 2]
+        flat = sum(1 for x in RH if x["sd"] < 60)
+
+        def m_tx(m):
+            return f"{E.js_round(m)}분" if m < 90 else js_fixed(m / 60, 1) + "시간"
+        F.append({"lvl": "mid" if med < 60 else "ok", "title": "번호마다 리듬이 너무 일정함",
+                  "detail": (f"번호 하나 안에서 접속 → 다음 접속 간격이 매번 거의 같아요 (흔들림 보통 {m_tx(med)}, {len(RH)}개 중 {flat}개가 "
+                             f"1시간 미만). 주간 일정에서 계단처럼 보이는 모양이에요 → 시간표 짜기에서 [가끔 변칙]을 켜 보세요." if med < 60 else
+                             f"번호 하나 안에서 접속 → 다음 접속 간격이 매번 충분히 달라요 (흔들림 보통 {m_tx(med)}"
+                             + (f", 1시간 미만인 번호 {flat}개" if flat else "") + ")."),
+                  "chart": ("dots", [(x["sd"], f"{key_name(x['k'])} 흔들림 {m_tx(x['sd'])}") for x in RH], 0, max([180] + sds)),
+                  "note": "점 하나 = 번호(군) 하나의 \"접속 → 다음 접속 간격\"이 매번 얼마나 흔들리는지 (왼쪽일수록 매일 같은 리듬)"})
+        cy = [x["avg"] for x in RH]
+        csd, a, b = _sd(cy), min(cy), max(cy)
+        d24 = sum(1 for x in RH if abs(x["avg"] - 1440) <= 60)
+        bad = csd < 90 or d24 / len(RH) > 0.4
+        F.append({"lvl": "mid" if bad else "ok", "title": "번호마다 켜는 주기",
+                  "detail": (f"번호 {len(RH)}개가 평균 {h_tx(a)}~{h_tx(b)}마다 접속하고, {d24}개가 하루(24시간 ±1시간) 주기예요. 모든 번호가 같은 "
+                             f"주기로 도는 공통점이 보여요 → 시간표 짜기에서 [캐릭터 휴식]을 끄고 [번호마다 성향]을 켜면 번호마다 휴식 습관이 달라져요."
+                             if bad else f"번호마다 평균 {h_tx(a)}~{h_tx(b)}마다 접속해서 주기가 서로 달라요 (하루 주기인 번호 {d24}개)."),
+                  "chart": ("dots", [(x["avg"], f"{key_name(x['k'])} 평균 {h_tx(x['avg'])}마다 접속") for x in RH], min(1200, a), max(1680, b)),
+                  "note": "점 하나 = 번호(군) 하나가 평균 몇 시간마다 다시 접속하는지"})
+    # ③ 가동 시간이 기준 끝에 몰림
+    all_len = [v for p in per for v in p["lens"]]
+    if len(all_len) >= 20:
+        edge = sum(1 for v in all_len if abs(v - op_lo) <= 3 or abs(v - op_hi) <= 3)
+        s_ = edge / len(all_len)
+        o1, o2 = num_tx(E._num(st.get("opMin"), 10)), num_tx(E._num(st.get("opMax"), 18))
+        F.append({"lvl": "mid" if s_ > 0.2 else "ok", "title": "가동 시간이 기준 끝에 몰림",
+                  "detail": (f"세션 {len(all_len)}개 중 {edge}개({js_fixed(s_ * 100, 0)}%)가 딱 {o1}시간 또는 {o2}시간(±3분)이에요. "
+                             f"기준 끝에서 잘린 것처럼 보여요." if s_ > 0.2 else
+                             f"딱 {o1}시간·{o2}시간(±3분)으로 끝나는 세션은 {edge}개({js_fixed(s_ * 100, 0)}%)라 괜찮아요."),
+                  "chart": None, "note": ""})
+    # ④ 시간대별 접속·종료 수
+    if len(ev) >= 48:
+        hr = [0] * 24
+        for t, _a in ev:
+            hr[E.local_dt(t).hour] += 1
+        avg = len(ev) / 24
+        mx, mn = max(hr), min(hr)
+        hb, hq = hr.index(mx), hr.index(mn)
+        bad = mx > avg * 2.2 or mn < avg * 0.25
+        F.append({"lvl": "mid" if bad else "ok", "title": "시간대별 접속·종료 수",
+                  "detail": (f"{hb}시대({mx}번)에 몰리고 {hq}시대({mn}번)는 비어 있어요. 시간대별로 고르지 않아요." if bad else
+                             f"가장 많은 {hb}시대 {mx}번, 가장 적은 {hq}시대 {mn}번이에요. 한 시간대에 크게 몰리거나 비지는 않았어요."),
+                  "chart": ("bars", hr, [f"{i}시" if i % 6 == 0 else "" for i in range(24)], [f"{i}시대: {v}번" for i, v in enumerate(hr)], None),
+                  "note": "막대 하나 = 한 시간 (0시 ~ 23시) · 30일 동안 접속·종료를 합친 횟수"})
+    return F

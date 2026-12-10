@@ -41,7 +41,27 @@ H = E.PT_H
 M = E.PT_M
 STATUS_TEXT = {"wait": "대기", "on": "🟢 접속중", "done": "종료"}
 EXCLUDED = "⏸️ 시간표 제외"
-SETTING_KEYS = ("opMin", "opMax", "restOn", "restMin", "restMax", "swOn", "swMin", "swMax", "spMin")
+SETTING_KEYS = ("opMin", "opMax", "restOn", "restMin", "restMax", "swOn", "swMin", "swMax", "spMin",
+                "traitOn", "ovOn", "ovPct", "irOn", "irPct")
+REST_WARN = ("⚠ 캐릭터 휴식이 켜져 있으면 번호마다 휴식 습관이 안 쓰여서, 모든 번호가 하루에 한 번씩 조금씩 당겨지며 켜는 "
+             "계단 모양이 돼요. 끄는 걸 권해요 (꺼도 최소 8시간은 지켜요).")
+
+
+def team_tid(repo) -> str:
+    """성향 뽑기용 팀 이름 (기존 관제탑과 같게: 타문팀 = 't1')"""
+    return "t%s" % (getattr(repo, "team_id", None) or 1)
+
+
+def run_extra(st: dict) -> str:
+    """결과 요약 끝에 붙일 말: 성향 · 겹침 · 변칙"""
+    out = []
+    if st.get("trait"):
+        out.append("번호마다 성향 적용")
+    if st.get("ov") is not None:
+        out.append(f"일부러 남긴 겹침 {st['ov']}곳")
+    if st.get("ir") is not None:
+        out.append("가끔 변칙 " + " · ".join(f"{E.IR_NAMES[k]} {st['ir'].get(k, 0)}" for k in ("short", "skip", "split")))
+    return (", " + ", ".join(out)) if out else ""
 
 
 # ---------------------------------------------------------------- 작은 도구
@@ -755,9 +775,10 @@ class PartyView(QWidget):
 def fill_preview(table: QTableWidget, S: E.Schedule, P: dict, pc_label) -> None:
     """파티 하나 계산 결과: 날짜 · 기준 세션 · 멤버별 세션 · 함께 접속한 시간"""
     act = S.active_parties()
-    if not any(x is P or x.get("id") == P.get("id") for x in act):
+    act = [P if x.get("id") == P.get("id") else x for x in act]
+    if not any(x is P for x in act):
         act = act + [P]
-    C = S.pt_compute(P, S.others_ev(act))
+    C = S.pt_compute(P, S.others_for(P, act))
     fol = C["followers"]
     cols = ["날짜", "기준" if P.get("basis") == "leader" else "랜덤 기준"] + fol + ["함께 접속"]
     table.setColumnCount(len(cols))
@@ -975,6 +996,23 @@ class GenView(QScrollArea):
         self.sw_min = spin(0, 600, 15, "분")
         self.sw_max = spin(0, 600, 60, "분")
         self.sp_min = spin(1, 120, 20, "분")
+        self.rest_warn = QLabel(REST_WARN)
+        self.rest_warn.setWordWrap(True)
+        self.rest_on.toggled.connect(self._rest_warn)
+        # 짜는 방식 (v7.2~7.4)
+        self.trait_on = QCheckBox("번호마다 성향")
+        self.btn_reseed = button("🎲 성향 새로 뽑기", "", self._reseed,
+                                 "번호마다 성향만 새로 정해요 (시간표는 [실행]을 눌러야 바뀌어요)")
+        self.btn_traits = button("번호별 성향 보기 ▾", "", self._toggle_traits)
+        self.btn_traits.setCheckable(True)
+        self.ov_on = QCheckBox("겹침 남기기")
+        self.ov_pct = spin(1, 30, 8, "%")
+        self.ir_on = QCheckBox("가끔 변칙")
+        self.ir_pct = spin(1, 30, 10, "%")
+        self.traits_box = QLabel()
+        self.traits_box.setTextFormat(Qt.RichText)
+        self.traits_box.setWordWrap(True)
+        self.traits_box.setVisible(False)
         self.btn_set = button("기준 저장", "primary", self._save_settings)
         grid = QGridLayout()
         grid.setHorizontalSpacing(px(8))
@@ -986,10 +1024,20 @@ class GenView(QScrollArea):
         grid.addWidget(group(self.sw_min, "~", self.sw_max, "같은 PC A 종료 → B 접속 (A·B 번갈아 쓰는 번호만)"), 2, 1)
         grid.addWidget(QLabel("최소 간격"), 3, 0)
         grid.addWidget(group(self.sp_min, "서로 다른 계정의 접속·종료 시각을 이만큼 떨어뜨림 (파티 계산 · 이어서 뽑기)"), 3, 1)
+        grid.addWidget(self.rest_warn, 4, 0, 1, 2)
+        grid.addWidget(QLabel("<b>짜는 방식</b>"), 5, 0, 1, 2)
+        grid.addWidget(self.trait_on, 6, 0)
+        grid.addWidget(group(self.btn_reseed, self.btn_traits,
+                             "번호마다 가동 시간·휴식 습관·변칙 비율을 다르게 (30일을 펼쳐도 번호끼리 공통점이 안 잡히게)"), 6, 1)
+        grid.addWidget(self.ov_on, 7, 0)
+        grid.addWidget(group(self.ov_pct, "접속·종료 일부를 같은 팀 다른 번호 바로 옆에 일부러 붙여 둠 (자로 잰 모양 피하기)"), 7, 1)
+        grid.addWidget(self.ir_on, 8, 0)
+        grid.addWidget(group(self.ir_pct, "세션 일부를 짧게만 켜기 · 하루 쉬기 · 나눠 켜기로 (매일 같은 리듬 깨기, 번호마다 비율 다름)"), 8, 1)
         gw = QWidget()
         gl = QVBoxLayout(gw)
         gl.setContentsMargins(0, 0, 0, 0)
         gl.addLayout(grid)
+        gl.addWidget(self.traits_box)
         gl.addWidget(self.btn_set, 0, Qt.AlignLeft)
         lay.addWidget(block("가동·휴식 기준", gw, icon="", tip="시간표 짜기와 파티 계산에 써요"))
 
@@ -1023,8 +1071,9 @@ class GenView(QScrollArea):
         self.f_start = date_edit(kst_qdate(1))
         self.f_days = spin(1, 62, 30, "일")
         self.f_b = QCheckBox("B군 포함 (A·B 둘 다 쓰는 번호는 번갈아)")
-        self.f_b.setChecked(True)
+        self.f_b.setChecked(False)
         self.f_last = spin(1, 200, 38)
+        self._def_sig = None
         self.cont_box = group("언제부터", self.when, self.cut, "새로 짤 기간", self.days)
         self.fresh_box = group("시작일", self.f_start, "기간", self.f_days, "번호 1 ~", self.f_last, self.f_b)
         self.mode_cont.toggled.connect(self._mode_changed)
@@ -1090,6 +1139,13 @@ class GenView(QScrollArea):
         self.sw_min.setValue(int(float(st.get("swMin", 15))))
         self.sw_max.setValue(int(float(st.get("swMax", 60))))
         self.sp_min.setValue(int(float(st.get("spMin", 4))))
+        self.trait_on.setChecked(bool(st.get("traitOn")))
+        self.ov_on.setChecked(bool(st.get("ovOn")))
+        self.ov_pct.setValue(int(float(st.get("ovPct", 8))))
+        self.ir_on.setChecked(bool(st.get("irOn")))
+        self.ir_pct.setValue(int(float(st.get("irPct", 10))))
+        self._rest_warn()
+        self._fill_traits()
         # 사용 체크
         while self.use_row.count():
             w = self.use_row.takeAt(0).widget()
@@ -1115,10 +1171,16 @@ class GenView(QScrollArea):
                 h.addWidget(cb)
             box.setObjectName("cardSlot")
             self.use_row.addWidget(box)
-        if nums:
-            self.f_last.setValue(max(nums))
+        # ① 처음부터 짜기 기본값: 번호 = 이 팀 가장 큰 번호, B군 포함 = 이 팀에 B군 사용 번호가 있을 때만 (v7.7 보완)
+        dsig = (tuple(nums), repr(sorted(((d.get("use_check") or {}).items()), key=lambda x: str(x[0]))))
+        if dsig != self._def_sig:
+            self._def_sig = dsig
+            if nums:
+                self.f_last.setValue(max(nums))
+            self.f_b.setChecked(bool(S) and any(S.is_used(a, "B") for a in nums))
         for w in (self.op_min, self.op_max, self.rest_on, self.rest_min, self.rest_max, self.sw_on, self.sw_min,
-                  self.sw_max, self.sp_min, self.btn_set, self.btn_use, self.btn_run, self.btn_undo,
+                  self.sw_max, self.sp_min, self.trait_on, self.btn_reseed, self.ov_on, self.ov_pct, self.ir_on, self.ir_pct,
+                  self.btn_set, self.btn_use, self.btn_run, self.btn_undo,
                   self.mode_cont, self.mode_fresh, self.when, self.days, self.f_start, self.f_days, self.f_b, self.f_last):
             w.setEnabled(admin and not self._busy)
         self.cut.setEnabled(admin and self.when.currentIndex() == 2)
@@ -1139,13 +1201,62 @@ class GenView(QScrollArea):
                     "restOn": 1 if self.rest_on.isChecked() else 0, "restMin": round(self.rest_min.value(), 1),
                     "restMax": round(max(self.rest_min.value(), self.rest_max.value()), 1),
                     "swOn": 1 if self.sw_on.isChecked() else 0, "swMin": self.sw_min.value(),
-                    "swMax": max(self.sw_min.value(), self.sw_max.value()), "spMin": self.sp_min.value()})
+                    "swMax": max(self.sw_min.value(), self.sw_max.value()), "spMin": self.sp_min.value(),
+                    "traitOn": 1 if self.trait_on.isChecked() else 0, "traitSeed": int(cur.get("traitSeed") or 1),
+                    "ovOn": 1 if self.ov_on.isChecked() else 0, "ovPct": self.ov_pct.value(),
+                    "irOn": 1 if self.ir_on.isChecked() else 0, "irPct": self.ir_pct.value()})
         return cur
+
+    def _rest_warn(self) -> None:
+        self.rest_warn.setStyleSheet(f"color:{T('warn')}; font-weight:bold;")
+        self.rest_warn.setVisible(self.rest_on.isChecked())
+
+    def _toggle_traits(self) -> None:
+        on = self.btn_traits.isChecked()
+        self.btn_traits.setText("번호별 성향 보기 ▴" if on else "번호별 성향 보기 ▾")
+        self.traits_box.setVisible(on)
+        self._fill_traits()
+
+    def _fill_traits(self) -> None:
+        """번호별 성향 보기 (저장된 기준으로): 번호 · 가동 평균 · 휴식 · 변칙 %"""
+        if not self.btn_traits.isChecked():
+            return
+        d = self.tab.data or {}
+        st = E.abs_settings(d.get("settings") or {})
+        if not st.get("traitOn"):
+            self.traits_box.setText(f"<span style='color:{T('muted')}'>[번호마다 성향]이 꺼져 있어요. 켜고 [기준 저장]을 누르면 보여요.</span>")
+            return
+        rows = E.traits_preview(team_tid(self.tab.repo), d.get("sched") or {}, d.get("use_check") or {}, d.get("settings") or {})
+        rest_word = "휴식" if not st.get("restOn") else "쉬는 간격"
+        cells = []
+        for x in rows:
+            t = f"<b>{int(x['a']):02d}번</b> 가동 {x['len']}h {x['lenW']}"
+            if x["gap"] is not None:
+                t += f" · {rest_word} {x['gap']}h {x['gapW']}"
+            if x["ir"] is not None:
+                t += f" · 변칙 {x['ir']}%"
+            cells.append(t)
+        per_row = 2
+        trs = "".join("<tr>" + "".join(f"<td style='padding:1px 28px 1px 0; white-space:nowrap'>{c}</td>" for c in cells[i:i + per_row]) + "</tr>"
+                      for i in range(0, len(cells), per_row))
+        self.traits_box.setText(f"<span style='color:{T('muted')}'>성향 뽑기 번호 {st.get('traitSeed', 1)} · "
+                                f"가동·휴식 = 평균(시간), 짧은 편/보통/긴 편</span><table>{trs}</table>")
+
+    def _reseed(self) -> None:
+        cur = dict((self.tab.data or {}).get("settings") or {})
+        seed = int(cur.get("traitSeed") or 1) + 1
+        if QMessageBox.question(self, "성향 새로 뽑기", "번호마다 성향을 새로 뽑을까요?\n"
+                                "(성향만 바뀌고, 시간표는 [실행]을 눌러야 바뀌어요)") != QMessageBox.Yes:
+            return
+        cur["traitSeed"] = seed
+        self.tab.save_part("settings", cur, f"성향 새로 뽑기 (번호 {seed})")
 
     def _save_settings(self) -> None:
         v = self._settings_value()
         note = (f"가동 {v['opMin']}~{v['opMax']}시간, 휴식 {'켬' if v['restOn'] else '끔'} {v['restMin']}~{v['restMax']}시간, "
-                f"교대 {'켬' if v['swOn'] else '끔'} {v['swMin']}~{v['swMax']}분, 최소 간격 {v['spMin']}분")
+                f"교대 {'켬' if v['swOn'] else '끔'} {v['swMin']}~{v['swMax']}분, 최소 간격 {v['spMin']}분, "
+                f"성향 {'켬' if v['traitOn'] else '끔'}, 겹침 {str(v['ovPct']) + '%' if v['ovOn'] else '끔'}, "
+                f"변칙 {str(v['irPct']) + '%' if v['irOn'] else '끔'}")
         self.tab.save_part("settings", v, note)
 
     def _save_use(self) -> None:
@@ -1176,6 +1287,7 @@ class GenView(QScrollArea):
         else:
             save_settings = None
         actor = tab.repo.actor or ""
+        tid = team_tid(tab.repo)
         at = E.kst_now().strftime("%Y-%m-%d %H:%M")
         if self.mode_cont.isChecked():
             mode = ["next", "now", "at"][self.when.currentIndex()]
@@ -1190,10 +1302,10 @@ class GenView(QScrollArea):
                 return
 
             def work():
-                _before, st = E.regen_continue(sched, use, settings, mode, cut, days)
+                _before, st = E.regen_continue(sched, use, settings, mode, cut, days, tid=tid)
                 note = (f"이어서 새로 뽑기 ({mode}, {days}일): {st['numbers']}대, 남김 {st['kept']}, 새 세션 {st['made']}, "
                         f"가동 {st['minH']}~{st['maxH']}시간 (평균 {st['avgH']}), 휴식 기준 못 맞춤 {st['restMiss']}, "
-                        f"{st['floor']} ~ {st['until']}")
+                        f"{st['floor']} ~ {st['until']}" + run_extra(st))
                 if save_settings is not None:
                     tab.repo.set_schedule_part("settings", save_settings, "시간표 짜기 전에 기준 저장")
                 tab.repo.save_schedule(sched, note, {"kind": "continue", "at": at, "by": actor, "note": note, "stats": st})
@@ -1211,10 +1323,10 @@ class GenView(QScrollArea):
                 return
 
             def work():
-                new, st = E.generate_fresh(sched, use, settings, start, days, with_b, last)
+                new, st = E.generate_fresh(sched, use, settings, start, days, with_b, last, tid=tid)
                 note = (f"처음부터 새로 짜기 ({start}부터 {days}일, {'B군 포함' if with_b else 'A군만'}): {st['numbers']}대, "
                         f"새 세션 {st['made']}, 가동 {st['minH']}~{st['maxH']}시간 (평균 {st['avgH']}), "
-                        f"휴식 기준 못 맞춤 {st['restMiss']}")
+                        f"휴식 기준 못 맞춤 {st['restMiss']}" + run_extra(st))
                 if save_settings is not None:
                     tab.repo.set_schedule_part("settings", save_settings, "시간표 짜기 전에 기준 저장")
                 tab.repo.save_schedule(new, note, {"kind": "fresh", "at": at, "by": actor, "note": note, "stats": st})

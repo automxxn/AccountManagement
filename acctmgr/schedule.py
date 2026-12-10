@@ -93,7 +93,9 @@ def abs_ms(s):
 
 
 ABS_DEF = {"spMin": 4, "spMax": 11, "minRemain": 60, "minSlack": 3, "gapBefore": 60, "backMin": 2, "backMax": 5,
-           "opMin": 10, "opMax": 18, "restOn": 0, "restMin": 6, "restMax": 24, "swOn": 0, "swMin": 15, "swMax": 60}
+           "opMin": 10, "opMax": 18, "restOn": 0, "restMin": 6, "restMax": 24, "swOn": 0, "swMin": 15, "swMax": 60,
+           # v7.2~7.4 시간표 짜기: 번호마다 성향 / 겹침 남기기 / 가끔 변칙
+           "traitOn": 0, "traitSeed": 1, "ovOn": 0, "ovPct": 8, "irOn": 0, "irPct": 10}
 
 
 def _num(v, dflt):
@@ -248,30 +250,41 @@ class Schedule:
                 pE = -1 if r() < .5 else 1
                 rS = rand_int(r, 0, n_off)
                 rE = rand_int(r, 0, n_off)
+                # v7.4 보완: 기준 계정이 가동 기준보다 짧게 켠 세션(가끔 변칙·나눠 켜기)은 따라가는 계정도 같이 짧게
+                b_len = b['e'] - b['s']
+                short_b = b_len < op_min
+                dur_lo = max(PT_H, b_len - 2 * off_hi) if short_b else op_min
+                dur_hi = min(op_max, b_len + 2 * off_hi) if short_b else op_max
+                need = max(0, b_len - 2 * off_hi) if short_b else N
+                gap_min = PT_H / 2 if short_b else PT_H     # 나눠 켜기 사이(1.5시간~)도 따라갈 수 있게
                 combos = [[pS, pE], [-1, 1], [pS, -pE], [-pS, pE], [1, -1]]
                 pick, best_score = None, float('-inf')
                 for sS, sE in combos:
                     s = pick_off(b['s'], sS, rS)
                     e = pick_off(b['e'], sE, rE)
-                    if s < prev_e + PT_H:
+                    if s < prev_e + gap_min:
                         continue
                     du = e - s
                     ov = min(e, b['e']) - max(s, b['s'])
-                    dur_ok = op_min <= du <= op_max
-                    if dur_ok and ov >= N:
+                    dur_ok = dur_lo <= du <= dur_hi
+                    if dur_ok and ov >= need:
                         pick = (s, e)
                         break
                     score = (1e12 if dur_ok else 0) + ov
                     if score > best_score:
                         best_score, pick = score, (s, e)
-                if pick is None:
-                    s0 = prev_e + PT_H
-                    pick = (s0, max(s0 + op_min, b['e'] + off_lo))
+                if pick is None:      # v7.4 보완: 딱 1시간 쉬기 없앰
+                    s0 = prev_e + gap_min + rand_int(r, 0, 90) * PT_M
+                    pick = (s0, max(s0 + dur_lo, b['e'] + off_lo))
                 s, e = pick
-                if e - s > op_max:
-                    e = s + op_max
-                if e - s < op_min:
-                    e = s + op_min
+
+                # 가동 시간 기준은 꼭 지킴 — v7.4 보완: 딱 경계로 자르지 않고 범위 안쪽으로 몇 분~30분 랜덤
+                def slack():
+                    return rand_int(r, 1, max(1, min(30, js_round((dur_hi - dur_lo) / PT_M / 3)))) * PT_M
+                if e - s > dur_hi:
+                    e = s + dur_hi - slack()
+                if e - s < dur_lo:
+                    e = s + dur_lo + slack()
                 s = js_round(s / PT_M) * PT_M
                 e = js_round(e / PT_M) * PT_M
                 if e <= s + PT_H:
@@ -296,28 +309,54 @@ class Schedule:
     def active_parties(self):
         return [p for p in self.PARTIES if p and p.get('on') is not False and len(p.get('members') or []) >= 2]
 
-    def others_ev(self, act=None):
-        act = self.active_parties() if act is None else act
-        member_set = set(k for p in act for k in p['members'])
-        ev = []
+    @staticmethod
+    def followers_of(P):
+        mem = list(P.get('members') or [])
+        return [x for x in mem if x != P.get('leader')] if P.get('basis') == 'leader' else mem
+
+    def _ev_of(self, act):
+        """v7.4 보완: 따라가는 계정이 피해야 할 동작 = 파티를 따라가는 계정이 아닌 사용 중인 계정의 원본 시각 (다른 파티 기준 계정 포함)"""
+        follow_set = set(k for p in act for k in self.followers_of(p))
+        ev_of = {}
         for a in self.all_nums():
             for g in ('A', 'B'):
                 k = '%d%s' % (a, g)
-                if k in member_set or not self.is_used(a, g):
+                if k in follow_set or not self.is_used(a, g):
                     continue
+                ev_of[k] = []
                 for r in self.pt_raw(k):
                     x = pt_sess(r)
-                    ev.extend([x['s'], x['e']])
-        return ev
+                    ev_of[k].extend([x['s'], x['e']])
+        return ev_of
+
+    def _others_iter(self, act):
+        """파티를 목록 순서대로: (파티, 피할 시각 = 앞에서 정한 다른 파티 따라가는 계정 + 이 파티 밖 계정, 계산 결과)"""
+        ev_of, placed_f = self._ev_of(act), []
+        for P in act:
+            mem = P.get('members') or []
+            others = list(placed_f)
+            for k in ev_of:
+                if k not in mem:
+                    others.extend(ev_of[k])
+            C = self.pt_compute(P, others)
+            for k in C['followers']:
+                for x in C['out'][k]:
+                    placed_f.extend([x['s'], x['e']])
+            yield P, others, C
+
+    def others_for(self, P, act):
+        """미리보기용: 파티 P 를 계산할 때 피할 시각 (act 안에서 P 앞 파티까지 반영)"""
+        for Q, others, _C in self._others_iter(act):
+            if Q is P:
+                return others
+        return []
 
     def pt_build(self):
         res = {}
         act = self.active_parties()
         if not act:
             return res
-        others = self.others_ev(act)
-        for P in act:
-            C = self.pt_compute(P, others)
+        for P, _others, C in self._others_iter(act):
             for k in C['followers']:
                 g = pt_split(k)[1]
                 frm, until, nw = P['from'], P.get('until') or '9999-12-31', C['out'][k]
@@ -620,7 +659,7 @@ def rest_rule(settings):
             "sw": (float(st.get("swMin", 15)), float(st.get("swMax", 60))) if st.get("swOn") else None}
 
 
-def rule_gap(rule, relay, prev_end, g_last_end, shape_gap, min_gap=1):
+def rule_gap(rule, relay, prev_end, g_last_end, shape_gap, min_gap=1, tr_gap=None, pers=None):
     lo, hi, miss = float(max(1, min_gap)), float("inf"), False
     if relay and rule["sw"]:
         lo, hi = rule["sw"]
@@ -636,8 +675,18 @@ def rule_gap(rule, relay, prev_end, g_last_end, shape_gap, min_gap=1):
             if not (relay and rule["sw"]):
                 lo = max(rlo, lo)
                 hi = max(rhi, lo)
+    if pers is not None and not rule["rest"] and not relay:     # v7.4 휴식 기준 꺼짐: 이 번호만의 휴식 습관
+        for _ in range(30):                                     # v7.6 한 번 휴식 최소 8시간: 모자라면 다시 뽑음
+            v = min(PERS_MAX, pers[0] * _random.lognormvariate(0.0, pers[1]))
+            if v >= PERS_MIN:
+                break
+        else:
+            v = PERS_MIN + _random.uniform(0, 90)
+        return max(lo, v), miss
     v = shape_gap
-    if not (lo <= v <= hi):
+    if tr_gap is not None:                  # v7.2 번호마다 성향
+        v = trait_pick(lo, hi, tr_gap) if hi != float("inf") else max(lo, v * (0.8 + 0.4 * tr_gap[0]))
+    elif not (lo <= v <= hi):
         v = _random.uniform(lo, hi) if hi != float("inf") else max(lo, v)
     return v, miss
 
@@ -653,9 +702,190 @@ def rule_len(rule, relay, s, other_last_end, L, op_lo, op_hi, gap_lo, gap_hi):
     return L
 
 
-def regen_continue(sched, acc, settings, mode, cut, days, now=None, other_teams=()):
-    """② 이어서 새로 뽑기. sched 를 그 자리에서 바꾸고 (실행 전 사본, 결과 요약)을 돌려줌.
-    other_teams: [(시간표, 사용체크), ...] 다른 팀 (없으면 빈 목록)"""
+# ---------------------------------------------------------------- v7.2~7.7 번호마다 성향 · 휴식 습관 · 가끔 변칙 · 겹침 남기기
+OV_LO = 1                  # 일부러 남기는 겹침도 다른 동작과 1분 이상
+OV_PAIR_MIN = 7 * 1440     # 같은 두 번호 겹침 사이 최소 (분)
+PERS_REST = (480, 1200)    # 휴식 습관 가운데 범위 (분, 8~20시간)
+PERS_MIN = 480             # 한 번 휴식 최소 8시간 (나눠 켜기 사이는 예외)
+PERS_SIG = (0.2, 0.55)     # 흔들림 (로그 정규 σ)
+PERS_MAX = 2160            # 한 번 휴식 최대 36시간
+PERS_AVOID = 60            # 가동+휴식 평균이 24시간 ±1시간이면 밖으로 옮김
+IR_KINDS = (("short", 0.40), ("skip", 0.35), ("split", 0.25))
+IR_SHORT = (240, 480)      # 짧게만 켜기: 4~8시간
+IR_SKIP1 = (1080, 1800)    # 하루 쉬기(한 군만 쓰는 번호): 휴식 18~30시간
+IR_SKIP2 = (180, 480)      # 하루 쉬기(A·B 번갈아 쓰는 번호): 3~8시간 비움
+IR_SPLIT = (0.3, 0.6)      # 나눠 켜기: 앞 30~60% / 나머지
+IR_BREAK = (90, 240)       # 나눠 켜기 사이 1.5~4시간
+IR_NAMES = {"short": "짧게만 켜기", "skip": "하루 쉬기", "split": "나눠 켜기"}
+
+
+def trait_of(tid, a, seed):
+    r = _random.Random("%s|%s|%s" % (tid, a, seed))
+    tr = {"len": (r.uniform(0.2, 0.8), r.uniform(0.5, 0.8)), "gap": (r.uniform(0.2, 0.8), r.uniform(0.5, 0.8))}
+    tr["rest"] = (PERS_REST[0] * (PERS_REST[1] / PERS_REST[0]) ** r.random(), r.uniform(*PERS_SIG))
+    w = [r.uniform(0.2, 1.0) for _ in IR_KINDS]
+    tr["ir"] = (r.uniform(0.2, 1.8), tuple(x / sum(w) for x in w))
+    return tr
+
+
+def pers_mean(rc, sg):
+    """휴식 습관 (가운데 rc, 흔들림 sg) 을 최소 8시간 밑은 다시 뽑을 때의 평균 (분)"""
+    cdf = lambda x: 0.5 * (1 + math.erf(x / math.sqrt(2)))
+    z0 = math.log(PERS_MIN / rc) / sg
+    p = 1 - cdf(z0)
+    if p < 0.03:
+        return PERS_MIN + 45.0
+    return rc * math.exp(sg * sg / 2) * (1 - cdf(z0 - sg)) / p
+
+
+def pers_fix(tr, op_lo, op_hi):
+    lm = op_lo + min(0.75, max(0.25, tr["len"][0])) * (op_hi - op_lo)
+    rc, sg = tr["rest"]
+    cyc = lm + pers_mean(rc, sg)
+    if abs(cyc - 1440) >= PERS_AVOID:
+        return tr
+    for step in range(1, 200):
+        for d in ((1, -1) if cyc >= 1440 else (-1, 1)):
+            r2 = rc + d * 5 * step
+            if r2 >= PERS_MIN and abs(lm + pers_mean(r2, sg) - 1440) >= PERS_AVOID:
+                return dict(tr, rest=(float(r2), sg))
+    return tr
+
+
+def trait_fix(tr, op_lo, op_hi, rule):
+    if not rule.get("rest"):
+        return tr
+    (lc, lw), (gc, gw) = tr["len"], tr["gap"]
+    rlo, rhi = rule["rest"]
+    R = rhi - rlo
+    if R <= 0:
+        return tr
+    base = op_lo + lc * (op_hi - op_lo) + rlo
+    if abs(base + gc * R - 1440) >= 30:
+        return tr
+    cands = [(t - base) / R for t in (1410, 1470)]
+    cands = [c for c in cands if 0.25 <= c <= 0.75]
+    if not cands:
+        return tr
+    return dict(tr, gap=(min(cands, key=lambda c: abs(c - gc)), gw))     # v7.7: rest·ir 도 그대로 남김
+
+
+def trait_pick(lo, hi, tc):
+    c = min(0.75, max(0.25, tc[0]))
+    u = _random.betavariate(5.0 * c, 5.0 * (1.0 - c))
+    return lo + u * (hi - lo)
+
+
+def ir_roll(pct, ws=None):
+    if _random.random() >= max(0.0, min(0.5, pct / 100.0)):
+        return None
+    r, acc = _random.random(), 0.0
+    for i, (k, w) in enumerate(IR_KINDS):
+        acc += ws[i] if ws else w
+        if r < acc:
+            return k
+    return "short"
+
+
+def trait_word(c):
+    return "짧은 편" if c < 0.4 else ("긴 편" if c > 0.6 else "보통")
+
+
+def team_traits(tid, settings, a_list, single=None):
+    """번호별 성향 (켜져 있을 때만) → {번호: 성향}. single: 한 군만 쓰는 번호 모음"""
+    st = abs_settings(settings)
+    if not st.get("traitOn"):
+        return {}
+    op_lo, op_hi = int(st["opMin"] * 60), int(st["opMax"] * 60)
+    rule = rest_rule(settings)
+    out = {}
+    for a in a_list:
+        tr = trait_of(tid, str(a), st.get("traitSeed", 1))
+        if single is None or str(a) in single:
+            tr = trait_fix(tr, op_lo, op_hi, rule)
+            if not rule.get("rest"):
+                tr = pers_fix(tr, op_lo, op_hi)
+        out[str(a)] = tr
+    return out
+
+
+def traits_preview(tid, sched, acc, settings):
+    """번호별 성향 보기: [{a, len(시간), lenW, gap(시간)|None, gapW, ir(%)|None}]"""
+    st = abs_settings(settings)
+    if not st.get("traitOn"):
+        return []
+    per = _parse_sessions(sched, acc)
+    nums = sorted(per, key=lambda x: int(x) if str(x).isdigit() else 10 ** 6)
+    single = set(a for a in nums if len(set(x[2] for x in per[a])) == 1)
+    tr_all = team_traits(tid, settings, nums, single)
+    op_lo, op_hi = st["opMin"] * 60, st["opMax"] * 60
+    rule = rest_rule(settings)
+    out = []
+    for a in nums:
+        tr = tr_all.get(str(a))
+        if not tr:
+            continue
+        avg = lambda lo, hi, tc: round((lo + min(0.75, max(0.25, tc[0])) * (hi - lo)) / 60, 1)
+        gap = avg(rule["rest"][0], rule["rest"][1], tr["gap"]) if (rule["rest"] and a in single) else None
+        gapW = trait_word(tr["gap"][0])
+        if not rule["rest"] and a in single:
+            gap = round(tr["rest"][0] / 60, 1)
+            gapW = "짧은 편" if gap < 10.5 else ("긴 편" if gap > 15 else "보통")
+        out.append({"a": str(a), "len": avg(op_lo, op_hi, tr["len"]), "lenW": trait_word(tr["len"][0]),
+                    "gap": gap, "gapW": gapW,
+                    "ir": round(float(st.get("irPct", 10)) * tr["ir"][0]) if st.get("irOn") else None})
+    return out
+
+
+def _near_list(taken, m, within):
+    i = _bisect.bisect_left(taken, m)
+    out = []
+    j = i - 1
+    while j >= 0 and m - taken[j] < within:
+        out.append(taken[j])
+        j -= 1
+    j = i
+    while j < len(taken) and taken[j] - m < within:
+        out.append(taken[j])
+        j += 1
+    return out
+
+
+def ov_ok(taken, owner, pair_last, a, m, wall, want=True):
+    if _nearest(taken, m) < OV_LO:
+        return False
+    near = _near_list(taken, m, wall)
+    if want and not any(o != a for x in near for o in owner.get(x, ())):
+        return False
+    for x in _near_list(taken, m, max(wall, 10)):
+        for o in owner.get(x, ()):
+            if o == a:
+                continue
+            p = (min(a, o, key=int), max(a, o, key=int))
+            if p in pair_last and abs(m - pair_last[p]) < OV_PAIR_MIN:
+                return False
+    return True
+
+
+def ov_mark(taken, owner, pair_last, a, m, wall):
+    hit = False
+    for x in _near_list(taken, m, max(wall, 10)):
+        for o in owner.get(x, ()):
+            if o != a:
+                pair_last[(min(a, o, key=int), max(a, o, key=int))] = m
+                hit = hit or abs(x - m) < wall
+    return hit
+
+
+def ov_roll(pct):
+    r = _random.random()
+    p = max(0.0, min(0.3, pct / 100.0))
+    return "s" if r < p else ("e" if r < 2 * p else None)
+
+
+def regen_continue(sched, acc, settings, mode, cut, days, now=None, other_teams=(), tid="t1"):
+    """② 이어서 새로 뽑기 (참고코드 v7.7 regen_continue 그대로). sched 를 그 자리에서 바꾸고 (실행 전 사본, 결과 요약)을 돌려줌.
+    other_teams: [(시간표, 사용체크), ...] 다른 팀 (없으면 빈 목록). tid: 성향 뽑기용 팀 이름 (관제탑과 같게 't1')"""
     import copy
     before = copy.deepcopy(sched)
     _op = abs_settings(settings)
@@ -730,6 +960,7 @@ def regen_continue(sched, acc, settings, mode, cut, days, now=None, other_teams=
                 taken += [_mins(s_), _mins(e_)]
     other_cnt = len(taken)
     other_sorted = sorted(taken)
+    owner, pair_last, ov_made = {}, {}, 0          # v7.2 겹침: 이 팀 동작의 번호
     for a, X in per.items():
         for x in X:
             if a in plan and any(x is y for y in plan[a][2]):
@@ -737,10 +968,17 @@ def regen_continue(sched, acc, settings, mode, cut, days, now=None, other_teams=
             if not used(a, x[2]):
                 continue
             taken += [_mins(x[0]), _mins(x[1])]
+            owner.setdefault(_mins(x[0]), []).append(a)
+            owner.setdefault(_mins(x[1]), []).append(a)
     taken.sort()
+    traits = team_traits(tid, settings, list(plan), set(a for a in plan if len(plan[a][0]) == 1))   # v7.2 번호마다 성향
+    ov_on, ov_pct = bool(_op.get("ovOn")), float(_op.get("ovPct", 8))
+    ir_on, ir_pct = bool(_op.get("irOn")), float(_op.get("irPct", 10))
+    ir_cnt = {"short": 0, "skip": 0, "split": 0}
     made, durs, dist_other, kept_n = 0, [], [], 0
     for a in sorted(plan, key=lambda x: int(x)):
         ug, keep, drop = plan[a]
+        tr = traits.get(a)
         kept_n += len(keep)
         for x in drop:
             try:
@@ -752,29 +990,58 @@ def regen_continue(sched, acc, settings, mode, cut, days, now=None, other_teams=
         prev_end = last[1] if last else None
         g = (("B" if last[2] == "A" else "A") if relay else ug[0]) if last else ug[0]
         last_end = {gg: max([x[1] for x in keep if x[2] == gg] or [None], key=lambda v: v or datetime.min) for gg in ("A", "B")}
+        pend = None                            # v7.3 나눠 켜기 뒷부분 남은 길이(분)
         while True:
             placed = None
+            ovw = ov_roll(ov_pct) if ov_on else None
+            ir = ir_roll(ir_pct * (tr["ir"][0] if tr else 1), tr["ir"][1] if tr else None) if (ir_on and prev_end is not None and pend is None) else None
+            if ir == "split" and relay:
+                ir = "short"
             for G in (sp, max(1, sp - 1), max(1, sp - 2), 1, 0):
                 for _ in range(200):
                     miss = False
                     if prev_end is None:
                         s_ = floor + timedelta(minutes=_random.uniform(10, 1440))
                     else:
-                        gv_, miss = rule_gap(rule, relay, prev_end, last_end[g], gap_of(relay), max(5, glo) if relay else 1)
-                        s_ = prev_end + timedelta(minutes=gv_)
+                        if pend is not None:
+                            s_ = prev_end + timedelta(minutes=_random.uniform(*IR_BREAK))
+                        elif ir == "skip":
+                            s_ = prev_end + timedelta(minutes=_random.uniform(*(IR_SKIP2 if relay else IR_SKIP1)))
+                        else:
+                            gv_, miss = rule_gap(rule, relay, prev_end, last_end[g], gap_of(relay), max(5, glo) if relay else 1,
+                                                 tr["gap"] if tr else None, tr["rest"] if tr else None)
+                            s_ = prev_end + timedelta(minutes=gv_)
                         if s_ < floor:
                             s_ = floor + timedelta(minutes=_random.uniform(5, 120))
                     s_ = s_.replace(second=0, microsecond=0)
-                    L_ = rule_len(rule, relay, s_, last_end["B" if g == "A" else "A"], len_of(), op_lo, op_hi, glo, ghi)
+                    total = None
+                    if pend is not None:
+                        L_ = pend
+                    elif ir == "short":
+                        L_ = _random.uniform(*IR_SHORT)
+                    else:
+                        L_ = rule_len(rule, relay, s_, last_end["B" if g == "A" else "A"],
+                                      trait_pick(op_lo, op_hi, tr["len"]) if tr else len_of(), op_lo, op_hi, glo, ghi)
+                        if ir == "split":
+                            total, L_ = L_, L_ * _random.uniform(*IR_SPLIT)
                     e_ = s_ + timedelta(minutes=int(round(L_)))
-                    if _nearest(taken, _mins(s_)) >= G and _nearest(taken, _mins(e_)) >= G:
-                        placed = (s_, e_, miss)
+                    okS = ov_ok(taken, owner, pair_last, a, _mins(s_), sp, G == sp) if (ovw == "s" and G) else _nearest(taken, _mins(s_)) >= G
+                    okE = ov_ok(taken, owner, pair_last, a, _mins(e_), sp, G == sp) if (ovw == "e" and G) else _nearest(taken, _mins(e_)) >= G
+                    if okS and okE:
+                        placed = (s_, e_, miss, total)
                         break
                 if placed:
                     break
-            s_, e_, miss = placed
+            s_, e_, miss, total = placed
             if s_ >= horizon:
                 break
+            pend = (total - (e_ - s_).total_seconds() / 60) if total else None
+            if ir:
+                ir_cnt[ir] += 1
+            if ovw:
+                ov_made += 1 if ov_mark(taken, owner, pair_last, a, _mins(s_) if ovw == "s" else _mins(e_), sp) else 0
+            owner.setdefault(_mins(s_), []).append(a)
+            owner.setdefault(_mins(e_), []).append(a)
             row = {"d": s_.strftime("%Y-%m-%d"), "w": WD_KO[s_.weekday()], "in": s_.strftime("%H:%M"),
                    "out": e_.strftime("%H:%M"), "next": 1 if e_.date() > s_.date() else 0,
                    "up": round((e_ - s_).total_seconds() / 3600.0, 2), "grp": g}
@@ -804,7 +1071,9 @@ def regen_continue(sched, acc, settings, mode, cut, days, now=None, other_teams=
              "avgH": round(sum(durs) / len(durs), 1) if durs else None,
              "minGapOther": min(dist_other) if dist_other else None, "op": [_op["opMin"], _op["opMax"]],
              "floor": floor.strftime("%Y-%m-%d %H:%M"), "until": horizon.strftime("%Y-%m-%d"), "restMiss": rest_miss,
-             "rest": rule["rest"] is not None, "sw": rule["sw"] is not None}
+             "rest": rule["rest"] is not None, "sw": rule["sw"] is not None,
+             "trait": bool(traits), "ov": ov_made if ov_on else None, "sp": sp,
+             "ir": ir_cnt if ir_on else None}
     return before, stats
 
 
@@ -829,8 +1098,8 @@ def sched_key_group(k, r):
     return a, g
 
 
-def generate_fresh(sched, acc, settings, start_date, days, with_b, n_accts, other_teams=()):
-    """① 처음부터 새로 짜기 (참고코드 generate_schedule 그대로, 단 AM에서는 사용 체크가 꺼진 번호·군은 빼고 짬 — 사용자 요청).
+def generate_fresh(sched, acc, settings, start_date, days, with_b, n_accts, other_teams=(), tid="t1"):
+    """① 처음부터 새로 짜기 (참고코드 v7.7 generate_schedule 그대로, 단 AM에서는 사용 체크가 꺼진 번호·군은 빼고 짬 — 사용자 요청).
     - 미사용 번호·군의 지금 세션은 그대로 둔다 (지우지도 새로 짜지도 않음, 간격 계산에서도 뺌).
     - 사용 중인 번호(1~n_accts)는 지금 시간표를 버리고 새로 짠다. B군 포함이면 A·B 둘 다 쓰는 번호는 번갈아, 한 군만 쓰면 그 군만.
     - 모양(세션 길이·간격)은 이 팀의 지금 시간표(사용 중인 것)에서 가져온다 (원본: 첫 팀 시간표).
@@ -871,6 +1140,11 @@ def generate_fresh(sched, acc, settings, start_date, days, with_b, n_accts, othe
     dist_other, durs, nums = [], [], 0
     order = list(range(1, n_accts + 1))
     _random.shuffle(order)
+    traits = team_traits(tid, settings, order, None if with_b else set(str(x) for x in order))   # v7.2 번호마다 성향
+    ov_on, ov_pct, WALL = bool(_op.get("ovOn")), float(_op.get("ovPct", 8)), 5                  # 겹침 (새로 짜기 최소 간격 = 5분)
+    owner, pair_last, ov_made = {}, {}, 0
+    ir_on, ir_pct = bool(_op.get("irOn")), float(_op.get("irPct", 10))
+    ir_cnt = {"short": 0, "skip": 0, "split": 0}
     for a in order:
         groups = [g for g in (("A", "B") if with_b else ("A",)) if used(a, g)]
         if not groups:
@@ -881,30 +1155,61 @@ def generate_fresh(sched, acc, settings, start_date, days, with_b, n_accts, othe
         gap = gap_relay if relay else gap_single
         prev_end = None
         last_end = {"A": None, "B": None}
+        tr = traits.get(str(a))
+        pend = None
         while True:
             placed = None
+            ovw = ov_roll(ov_pct) if ov_on else None
+            ir = ir_roll(ir_pct * (tr["ir"][0] if tr else 1), tr["ir"][1] if tr else None) if (ir_on and prev_end is not None and pend is None) else None
+            if ir == "split" and relay:
+                ir = "short"
             for G in (5, 4, 3, 2, 1, 0):
                 for _ in range(200):
                     miss = False
                     if prev_end is None:
                         s = day0 + timedelta(minutes=_random.uniform(0, 1440))
+                    elif pend is not None:
+                        s = prev_end + timedelta(minutes=_random.uniform(*IR_BREAK))
+                    elif ir == "skip":
+                        s = prev_end + timedelta(minutes=_random.uniform(*(IR_SKIP2 if relay else IR_SKIP1)))
                     else:
-                        gv_, miss = rule_gap(rule, relay, prev_end, last_end[g], gap(), glo if relay else 1)
+                        gv_, miss = rule_gap(rule, relay, prev_end, last_end[g], gap(), glo if relay else 1,
+                                             tr["gap"] if tr else None, tr["rest"] if tr else None)
                         s = prev_end + timedelta(minutes=gv_)
                     s = s.replace(second=0, microsecond=0)
                     L = int(round(lenA() if g == "A" else lenB()))
                     if not (op_lo <= L <= op_hi):
                         L = int(round(_random.uniform(op_lo, op_hi)))
-                    L = int(round(rule_len(rule, relay, s, last_end["B" if g == "A" else "A"], L, op_lo, op_hi, glo, ghi)))
+                    if tr:
+                        L = int(round(trait_pick(op_lo, op_hi, tr["len"])))
+                    total = None
+                    if pend is not None:
+                        L = int(round(pend))
+                    elif ir == "short":
+                        L = int(round(_random.uniform(*IR_SHORT)))
+                    else:
+                        L = int(round(rule_len(rule, relay, s, last_end["B" if g == "A" else "A"], L, op_lo, op_hi, glo, ghi)))
+                        if ir == "split":
+                            total, L = L, int(round(L * _random.uniform(*IR_SPLIT)))
                     e = s + timedelta(minutes=L)
-                    if _nearest(taken, _mins(s)) >= G and _nearest(taken, _mins(e)) >= G:
-                        placed = (s, e, L, miss)
+                    ms, me = _mins(s), _mins(e)
+                    okS = ov_ok(taken, owner, pair_last, str(a), ms, WALL, G == 5) if (ovw == "s" and G) else _nearest(taken, ms) >= G
+                    okE = ov_ok(taken, owner, pair_last, str(a), me, WALL, G == 5) if (ovw == "e" and G) else _nearest(taken, me) >= G
+                    if okS and okE:
+                        placed = (s, e, L, miss, total)
                         break
                 if placed:
                     break
-            s, e, L, miss = placed
+            s, e, L, miss, total = placed
             if s >= end_limit:
                 break
+            pend = (total - L) if total else None
+            if ir:
+                ir_cnt[ir] += 1
+            if ovw:
+                ov_made += 1 if ov_mark(taken, owner, pair_last, str(a), _mins(s) if ovw == "s" else _mins(e), WALL) else 0
+            owner.setdefault(_mins(s), []).append(str(a))
+            owner.setdefault(_mins(e), []).append(str(a))
             key = str(a) if g == "A" else "%d_B" % a
             out.setdefault(key, []).append({
                 "d": s.strftime("%Y-%m-%d"), "w": WD_KO[s.weekday()],
@@ -933,5 +1238,7 @@ def generate_fresh(sched, acc, settings, start_date, days, with_b, n_accts, othe
              "avgH": round(sum(durs) / len(durs), 1) if durs else None,
              "minGapOther": min(dist_other) if dist_other else None, "restMiss": rest_miss,
              "op": [_op["opMin"], _op["opMax"]], "from": start_date, "until": end_limit.strftime("%Y-%m-%d"),
-             "withB": bool(with_b), "rest": rule["rest"] is not None, "sw": rule["sw"] is not None}
+             "withB": bool(with_b), "rest": rule["rest"] is not None, "sw": rule["sw"] is not None,
+             "trait": bool(traits), "ov": ov_made if ov_on else None, "sp": 5,
+             "ir": ir_cnt if ir_on else None}
     return ordered, stats

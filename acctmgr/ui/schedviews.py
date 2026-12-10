@@ -1,6 +1,6 @@
 """시간표 탭의 '주간 일정'과 '패턴 점검' (기존 관제탑에서 옮김).
 
-- 주간 일정: 고른 날부터 7일. [그래프 + 표 / 그래프 / 표 / 가동·휴식]
+- 주간 일정: 고른 날부터 7일 또는 30일(v7.7). [그래프 + 표 / 그래프 / 표 / 가동·휴식] (30일은 일자별 표 생략)
   그래프 = 번호마다 7일 가로 막대 (A군 위, B군 아래, 지금 접속중은 초록, 끝난 것은 흐리게) + 아래 동시 가동 대수
 - 패턴 점검: 앞으로 14일 시간표(파티 반영)에서 같은 시각 반복 · 같이 켜고 끄기 · 똑같은 가동 시간을 찾고,
   관리자는 그 계정을 [다시 섞기] (내일부터, 실행 전 시간표는 백업 → [되돌리기])
@@ -121,6 +121,7 @@ class WeekGraph(QWidget):
         self.single = False
         self.load_a: list[int] = []
         self.load_b: list[int] = []
+        self.nd = 7
         self._bars: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -129,14 +130,14 @@ class WeekGraph(QWidget):
     def row_h(self) -> int:
         return px(22) if self.single else px(36)
 
-    def set_data(self, rows, w_start, now, single, load_a, load_b) -> None:
-        self.rows, self.w_start, self.now, self.single = rows, w_start, now, single
+    def set_data(self, rows, w_start, now, single, load_a, load_b, nd: int = 7) -> None:
+        self.rows, self.w_start, self.now, self.single, self.nd = rows, w_start, now, single, nd
         self.load_a, self.load_b = load_a, load_b
         self.setFixedHeight(px(self.HEAD_H) + len(rows) * (self.row_h() + px(3)) + px(self.LOAD_H) + px(14))
         self.update()
 
     def _x(self, ms: float, left: float, width: float) -> float:
-        return left + (ms - self.w_start) / (7 * DAY) * width
+        return left + (ms - self.w_start) / (self.nd * DAY) * width
 
     def event(self, e) -> bool:
         if e.type() == QEvent.ToolTip:
@@ -161,8 +162,9 @@ class WeekGraph(QWidget):
         f.setPixelSize(px(11))
         p.setFont(f)
         line, faint, ink, muted_c = QColor(T("line")), QColor(T("faint")), QColor(T("ink")), QColor(T("muted"))
-        # 날짜 머리
-        for i in range(7):
+        # 날짜 머리 (30일: 날짜 아래 요일)
+        nd = self.nd
+        for i in range(nd):
             d = E.local_dt(self.w_start + i * DAY)
             x0 = self._x(self.w_start + i * DAY, left, width)
             wd = d.weekday()
@@ -170,19 +172,24 @@ class WeekGraph(QWidget):
             p.setPen(col)
             fb = QFont(f)
             fb.setBold(True)
+            if nd > 7:
+                fb.setPixelSize(px(10))
             p.setFont(fb)
-            p.drawText(QRectF(x0, 0, width / 7, px(18)), Qt.AlignCenter, f"{d.month:02d}/{d.day:02d} ({WD[wd]})")
+            p.drawText(QRectF(x0, 0, width / nd, px(18)), Qt.AlignCenter,
+                       f"{d.month:02d}/{d.day:02d} ({WD[wd]})" if nd <= 7 else
+                       (f"{d.month}/{d.day}" if (i == 0 or d.day == 1) else str(d.day)))
             p.setFont(f)
-            p.setPen(faint)
-            p.drawText(QRectF(x0, px(17), width / 7, px(16)), Qt.AlignCenter, "00 · 12시 · 24")
+            p.setPen(faint if nd <= 7 else col)
+            p.drawText(QRectF(x0, px(17), width / nd, px(16)), Qt.AlignCenter, "00 · 12시 · 24" if nd <= 7 else WD[wd])
         body_h = len(self.rows) * (rh + gap)
         bottom = top + body_h + px(self.LOAD_H) + px(6)
-        # 세로 줄: 날 경계 + 정오
-        for i in range(8):
+        # 세로 줄: 날 경계 + 정오 (30일: 7일마다 진한 줄)
+        for i in range(nd + 1):
             x = self._x(self.w_start + i * DAY, left, width)
-            p.setPen(QPen(line, 1))
+            strong = nd <= 7 or i % 7 == 0
+            p.setPen(QPen(QColor(T("muted")) if (nd > 7 and strong) else line, 1.6 if (nd > 7 and strong) else 1))
             p.drawLine(QPointF(x, top - px(2)), QPointF(x, bottom))
-            if i < 7:
+            if i < nd and nd <= 7:
                 xn = self._x(self.w_start + i * DAY + DAY / 2, left, width)
                 p.setPen(QPen(line, 1, Qt.DotLine))
                 p.drawLine(QPointF(xn, top), QPointF(xn, bottom))
@@ -197,7 +204,7 @@ class WeekGraph(QWidget):
             path.addRoundedRect(QRectF(left, y, width, rh), px(4), px(4))
             p.fillPath(path, track)
             for g, s, e, tip in bars:
-                cs, ce = max(s, self.w_start), min(e, self.w_start + 7 * DAY)
+                cs, ce = max(s, self.w_start), min(e, self.w_start + nd * DAY)
                 x0, x1 = self._x(cs, left, width), self._x(ce, left, width)
                 if self.single:
                     by, bh = y + px(3), rh - px(6)
@@ -258,7 +265,7 @@ class WeekGraph(QWidget):
             p.setPen(faint)
             p.drawText(QRectF(left + px(4), ly, width, px(14)), Qt.AlignLeft | Qt.AlignTop, f"최대 {max(tot)}대")
         # 지금
-        if self.w_start <= self.now <= self.w_start + 7 * DAY:
+        if self.w_start <= self.now <= self.w_start + nd * DAY:
             x = self._x(self.now, left, width)
             p.setPen(QPen(QColor(T("danger")), 1.5))
             p.drawLine(QPointF(x, top - px(4)), QPointF(x, bottom))
@@ -285,9 +292,12 @@ class WeekView(QScrollArea):
         self.date.setDisplayFormat("yyyy-MM-dd (ddd)")
         wheel_only_when_focused(self.date)
         self.date.dateChanged.connect(self.refresh)
-        row.addWidget(group(button("◀", "zoom", lambda: self._move(-7), "1주 전"), self.date,
-                            button("▶", "zoom", lambda: self._move(7), "1주 뒤"),
-                            button("오늘부터", "", lambda: self.date.setDate(_kst_qdate()), "오늘(한국 시간)부터 7일")))
+        row.addWidget(group(button("◀", "zoom", lambda: self._move(-self.nd()), "앞으로"), self.date,
+                            button("▶", "zoom", lambda: self._move(self.nd()), "뒤로"),
+                            button("오늘부터", "", lambda: self.date.setDate(_kst_qdate()), "오늘(한국 시간)부터")))
+        span_chips, self.span_group = _chips(["7일", "30일"], 1 if str(_sheet.settings().value("wk_span", "7")) == "30" else 0,
+                                             self._span)
+        row.addWidget(span_chips)
         self.grp = QComboBox()
         self.grp.addItems(["A·B군", "A군", "B군"])
         self.grp.currentIndexChanged.connect(self.refresh)
@@ -306,6 +316,8 @@ class WeekView(QScrollArea):
         lay.addWidget(self.graph)
         self.table_title = QLabel("<b>주간 일자별 상세 시간표</b>")
         lay.addWidget(self.table_title)
+        self.table_30 = muted("📋 일자별 상세 시간표는 7일 보기에서 보여요. (30일 보기는 그래프만)")
+        lay.addWidget(self.table_30)
         self.table = _table(["번호", "군", "게임", "캐릭터"] + [""] * 7)
         lay.addWidget(self.table)
         self.rest_title = QLabel()
@@ -313,7 +325,7 @@ class WeekView(QScrollArea):
         self.rest_title.setWordWrap(True)
         lay.addWidget(self.rest_title)
         self.rest = _table(["번호", "군", "캐릭터", "세션 순서 (접속→종료 가동 · 쉼 = 다음 접속까지 휴식)",
-                            "평균 가동", "평균 휴식", "가장 짧은 휴식", "이번 주 합계"])
+                            "평균 가동", "평균 휴식", "가장 짧은 휴식", "기간 합계"])
         self.rest.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         lay.addWidget(self.rest)
         lay.addStretch(1)
@@ -329,6 +341,15 @@ class WeekView(QScrollArea):
     def mode(self) -> str:
         return WK_MODES[max(0, self.mode_group.checkedId())][0]
 
+    def nd(self) -> int:
+        return 30 if self.span_group.checkedId() == 1 else 7
+
+    def _span(self, _i: int) -> None:
+        _sheet.settings().setValue("wk_span", str(self.nd()))
+        self._apply_mode()
+        self._sig = None
+        self.refresh()
+
     def _mode(self, _i: int) -> None:
         _sheet.settings().setValue("wk_mode", self.mode())
         self._apply_mode()
@@ -340,7 +361,8 @@ class WeekView(QScrollArea):
         for w in (self.title, self.graph):
             w.setVisible(m in ("both", "graph"))
         for w in (self.table_title, self.table):
-            w.setVisible(m in ("both", "table"))
+            w.setVisible(m in ("both", "table") and self.nd() == 7)
+        self.table_30.setVisible(m in ("both", "table") and self.nd() != 7)
         for w in (self.rest_title, self.rest):
             w.setVisible(m == "rest")
 
@@ -351,9 +373,10 @@ class WeekView(QScrollArea):
         now = E.kst_now_ms()
         picked = self.date.date().toString("yyyy-MM-dd")
         w_start = E.day_ms(picked)
-        w_end = w_start + 7 * DAY
+        nd = self.nd()
+        w_end = w_start + nd * DAY
         groups = [("A", "B"), ("A",), ("B",)][max(0, self.grp.currentIndex())]
-        sig = (id(S), picked, groups, self.mode(), now // (5 * M), T("ink"), px(10))
+        sig = (id(S), picked, groups, self.mode(), nd, now // (5 * M), T("ink"), px(10))
         if sig == self._sig:
             return
         self._sig = sig
@@ -361,14 +384,15 @@ class WeekView(QScrollArea):
         m = self.mode()
         if m in ("both", "graph"):
             self._fill_graph(S, accts, groups, w_start, w_end, now)
-        if m in ("both", "table"):
+        if m in ("both", "table") and nd == 7:
             self._fill_table(S, accts, groups, w_start)
         if m == "rest":
             self._fill_rest(S, accts, groups, w_start, w_end)
 
     # ----- 그래프
     def _fill_graph(self, S, accts, groups, w_start, w_end, now) -> None:
-        slots = 168
+        nd = (w_end - w_start) // DAY
+        slots = nd * 24
         load = {"A": [0] * slots, "B": [0] * slots}
         rows = []
         for a in accts:
@@ -394,9 +418,9 @@ class WeekView(QScrollArea):
                     bars.append((g, s, e, tip))
             if any(S.is_used(a, g) for g in groups):
                 rows.append((f"{a:02d}번", bars))
-        self.graph.set_data(rows, w_start, now, len(groups) == 1, load["A"], load["B"])
-        d0, d6 = E.fmt_date(w_start), E.fmt_date(w_start + 6 * DAY)
-        self.title.setText(f"<b>주간 7일 가동 그래프</b> ({d0} ~ {d6}) &nbsp; "
+        self.graph.set_data(rows, w_start, now, len(groups) == 1, load["A"], load["B"], nd)
+        d0, d6 = E.fmt_date(w_start), E.fmt_date(w_start + (nd - 1) * DAY)
+        self.title.setText(f"<b>{'월간 30일' if nd == 30 else '주간 7일'} 가동 그래프</b> ({d0} ~ {d6}) &nbsp; "
                            f"<span style='color:{A_COL}'>■</span> A군 (위) &nbsp; <span style='color:{B_COL}'>■</span> B군 (아래) &nbsp; "
                            f"<span style='color:{T('success')}'>■</span> 지금 접속중 &nbsp; "
                            f"<span style='color:{T('danger')}'>|</span> 지금 &nbsp; "
@@ -524,6 +548,75 @@ class WeekView(QScrollArea):
 
 
 # ================================================================ 패턴 점검
+class ShapeChart(QWidget):
+    """전체 모양 검사 그래프: ('bars', 값, 글, 설명, 강조) 막대 / ('dots', [(값, 설명)], 아래, 위) 점"""
+
+    def __init__(self, chart: tuple):
+        super().__init__()
+        self.chart = chart
+        self._tips: list[tuple[QRectF, str]] = []
+        self.setMinimumWidth(px(300))
+        self.setFixedHeight(px(96) if chart[0] == "bars" else px(40))
+
+    def event(self, e) -> bool:
+        if e.type() == QEvent.ToolTip:
+            pos = QPointF(e.pos())
+            tips = [t for r, t in self._tips if r.contains(pos)]
+            if tips:
+                QToolTip.showText(e.globalPos(), "\n".join(tips[:8]), self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(e)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        f = QFont(self.font())
+        f.setPixelSize(px(10))
+        p.setFont(f)
+        W, Hh = float(self.width()), float(self.height())
+        self._tips = []
+        purple, base_c, muted_c = QColor("#9B6BFF"), QColor(T("accent")), QColor(T("muted"))
+        if self.chart[0] == "bars":
+            _k, vals, labs, tips, hot = self.chart
+            n = len(vals)
+            mx = max([1] + list(vals))
+            lab_h = px(14)
+            bh = Hh - lab_h - px(2)
+            cw = W / max(1, n)
+            for i, v in enumerate(vals):
+                h = max(px(3) if v else 0, v / mx * bh)
+                r = QRectF(i * cw + cw * 0.12, bh - h, cw * 0.76, h)
+                bp = QPainterPath()
+                bp.addRoundedRect(r, px(2), px(2))
+                p.fillPath(bp, purple if (hot and hot[i]) else base_c)
+                p.setPen(muted_c)
+                p.drawText(QRectF(i * cw - cw, bh + px(1), cw * 3, lab_h), Qt.AlignHCenter | Qt.AlignTop, labs[i])
+                self._tips.append((QRectF(i * cw, 0, cw, Hh), tips[i]))
+        else:
+            _k, pts, lo, hi = self.chart
+            vals = [v for v, _t in pts]
+            a, b = min([lo] + vals), max([hi] + vals)
+            lw = px(70)
+            x0, x1 = lw, W - lw
+            cy = Hh / 2
+            p.setPen(QPen(QColor(T("line")), 2))
+            p.drawLine(QPointF(x0, cy), QPointF(x1, cy))
+            p.setPen(muted_c)
+            p.drawText(QRectF(0, 0, lw - px(4), Hh), Qt.AlignRight | Qt.AlignVCenter, f"{a / 60:.1f}시간")
+            p.drawText(QRectF(x1 + px(4), 0, lw, Hh), Qt.AlignLeft | Qt.AlignVCenter, f"{b / 60:.1f}시간")
+            c = QColor(base_c)
+            c.setAlpha(190)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            for v, t in pts:
+                x = x0 + (v - a) / max(1, b - a) * (x1 - x0)
+                p.drawEllipse(QPointF(x, cy), px(5), px(5))
+                self._tips.append((QRectF(x - px(6), 0, px(12), Hh), t))
+        p.end()
+
+
 class PatStrip(QWidget):
     """24시간 띠: 초록 점 = 접속, 빨간 점 = 종료, 큰 점(테두리) = 걸린 것"""
 
@@ -610,12 +703,13 @@ class PatternView(QScrollArea):
         lay.setContentsMargins(0, 0, px(6), 0)
         lay.setSpacing(px(8))
         head = QHBoxLayout()
-        title = QLabel(f"<b>패턴 점검</b> &nbsp;<span style='color:{T('muted')}'>앞으로 14일 시간표(파티 반영) 기준 · "
-                       f"사용 중인 {len(R['keys'])}개 계정</span>")
+        title = QLabel(f"<b>패턴 점검</b> &nbsp;<span style='color:{T('muted')}'>전체 모양은 앞으로 30일, 계정별 점검은 앞으로 14일 "
+                       f"시간표(파티 반영) 기준 · 사용 중인 {len(R['keys'])}개 계정</span>")
         title.setTextFormat(Qt.RichText)
         head.addWidget(title, 1)
         head.addWidget(button("다시 검사", "", self._recheck, "지금 시간표로 다시 검사해요"))
         lay.addLayout(head)
+        lay.addWidget(self._shape(S))
         if self.msg:
             m = QLabel(self.msg)
             m.setWordWrap(True)
@@ -657,6 +751,61 @@ class PatternView(QScrollArea):
     def showEvent(self, e) -> None:
         super().showEvent(e)
         QTimer.singleShot(0, self.refresh)
+
+    def _shape(self, S) -> QWidget:
+        """전체 모양 검사 (기존 관제탑 v7.7, 7항목 · 오늘 0시부터 30일)"""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, px(6))
+        v.setSpacing(px(6))
+        try:
+            F = C.shape_analyze(S, E.day_ms(E.kst_today()))
+        except Exception as e:
+            logsetup.log.exception("전체 모양 검사 실패", exc_info=e)
+            F = []
+        mid = sum(1 for f in F if f["lvl"] != "ok")
+        tag = (f"<span style='color:{T('warn')}'><b>주의 {mid}개</b></span>" if mid else
+               f"<span style='color:{T('success')}'><b>모두 괜찮음</b></span>") if F else ""
+        hd = QLabel(f"<b>전체 모양 검사</b> &nbsp;{tag} &nbsp;<span style='color:{T('muted')}'>계정 하나하나가 아니라 팀 전체를 "
+                    f"한꺼번에 본 모양 · 앞으로 30일</span>")
+        hd.setTextFormat(Qt.RichText)
+        hd.setWordWrap(True)
+        v.addWidget(hd)
+        if not F:
+            m = QLabel("앞으로 30일 시간표가 거의 없어서 아직 볼 수 없어요.")
+            m.setObjectName("hintBox")
+            v.addWidget(m)
+            return w
+        grid = QWidget()
+        gl = FlowLayout(grid, spacing=px(8))
+        for f in F:
+            ok = f["lvl"] == "ok"
+            col = T("success") if ok else T("warn")
+            card = QFrame()
+            card.setObjectName("shpCard")
+            card.setStyleSheet(f"QFrame#shpCard {{ background:{T('surface')}; border:1px solid {T('line')}; "
+                               f"border-left:4px solid {col}; border-radius:8px; }}")
+            card.setMinimumWidth(px(420))
+            card.setMaximumWidth(px(620))
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(px(12), px(8), px(12), px(8))
+            cv.setSpacing(px(4))
+            t = QLabel(f"{'🟢 괜찮음' if ok else '🟡 주의'} &nbsp;<b>{html.escape(f['title'])}</b>")
+            t.setTextFormat(Qt.RichText)
+            cv.addWidget(t)
+            dt = QLabel(f["detail"])
+            dt.setWordWrap(True)
+            dt.setStyleSheet(f"color:{T('ink2')};")
+            cv.addWidget(dt)
+            if f.get("chart"):
+                cv.addWidget(ShapeChart(f["chart"]))
+            if f.get("note"):
+                n = muted(f["note"])
+                n.setWordWrap(True)
+                cv.addWidget(n)
+            gl.addWidget(card)
+        v.addWidget(grid)
+        return w
 
     def _recheck(self) -> None:
         self.msg = ""
