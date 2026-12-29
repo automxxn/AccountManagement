@@ -8,8 +8,8 @@ import json
 from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QScrollArea, QSizePolicy, QStyle, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QWidget,
 )
 
@@ -20,6 +20,7 @@ from .common import (
     NO_USE, WARN, FlowLayout, GridDelegate, StatCard, T, badge, button, confirm_banned_game, copy_text, game_colors, label, muted,
     page_header, px, run_safely, style_table, use_chips, vline,
 )
+from .agents import cloud_id, latest_names, live_devices, now_cloud
 from .bg import bg
 from .connect import settings
 from .dialogs import AccountDialog, CharacterDialog, PcDialog
@@ -38,11 +39,13 @@ NET_COLS = (5, 6)           # MAC, 공인 IP: 실행기가 알려 준 값 (보�
 VIEWS = ["전체 보기", "PC 정보", "계정 정보"]
 PC_VIEW_ACC = {"상태", "용도"}             # PC 정보 보기에서도 보이는 계정 열
 ACC_VIEW_PC = {"번호", "컴퓨터", "자리"}    # 계정 정보 보기에서도 보이는 컴퓨터 열
-# 더블클릭으로 바로 수정, Ctrl+C/V. LD클라우드(2)는 연결된 실행기가 실제로 여는 클라우드라 보기만 한다 (PC 조종에서 정함)
+# 더블클릭으로 바로 수정, Ctrl+C/V. LD클라우드는 더블클릭하면 고르는 창이 뜬다
 EDIT_COLS = {1: "name", 3: "anydesk_id", 4: "anydesk_pw"}
+CLOUD_COL = 2               # LD클라우드: 연결된 실행기가 여는 클라우드 (지금 이름으로)
 REAL_ROLE = Qt.UserRole + 2         # 가려진 칸(암호)의 실제 값
 GAP_ROLE = Qt.UserRole + 3          # 컴퓨터 사이 간격 줄
 GROUP_START_ROLE = Qt.UserRole + 4  # 컴퓨터 칸의 첫 줄 (위쪽 테두리)
+EMPTY_ROLE = Qt.UserRole + 40       # 빈 자리의 계정 칸들 (안내 글은 BlockTable이 칸들에 걸쳐 그림)
 OFF = len(PC_COLUMNS)  # 계정 열이 시작하는 위치
 
 
@@ -103,6 +106,12 @@ class SheetDelegate(GridDelegate):
         if index.data(GAP_ROLE):
             return  # 간격 줄: 아무것도 안 그림 → 페이지 바탕
         painter.fillRect(option.rect, QColor(T("table_bg")))  # 블록 안쪽 바탕
+        if index.data(EMPTY_ROLE):   # 빈 자리: 세로 구분선 없이 바탕과 아래 줄만
+            r = option.rect
+            if option.state & QStyle.State_Selected:
+                painter.fillRect(r, QColor(T("accent_soft")))
+            painter.fillRect(r.left(), r.bottom() - 1, r.width(), 2, QColor(T("row_line")))
+            return
         super().paint(painter, option, index)
 
     def setEditorData(self, editor, index) -> None:
@@ -126,9 +135,44 @@ class BlockTable(QTableWidget):
         super().__init__(rows, cols)
         self.blocks: list[tuple[int, int]] = []  # (첫 줄, 마지막 줄)
         self.active_block: tuple[int, int] | None = None
+        self.empties: dict[int, tuple[str, str]] = {}  # 빈 자리 줄 → (안내 글, 색)
+
+    def _empty_span(self) -> tuple[int, int] | None:
+        """빈 자리 안내 글을 쓸 가로 범위: 화면에서 이어져 있는 계정 칸 묶음 중 가장 넓은 곳."""
+        hh = self.horizontalHeader()
+        best = cur = None
+        for v in range(hh.count()):
+            c = hh.logicalIndex(v)
+            if self.isColumnHidden(c):
+                continue
+            if c < OFF:
+                cur = None
+                continue
+            x, w = self.columnViewportPosition(c), self.columnWidth(c)
+            cur = (cur[0], x + w) if cur else (x, x + w)
+            if best is None or cur[1] - cur[0] > best[1] - best[0]:
+                best = cur
+        return best
+
+    def _paint_empties(self) -> None:
+        span = self._empty_span() if self.empties else None
+        if span is None:
+            return
+        p = QPainter(self.viewport())
+        p.setFont(self.font())
+        pad = px(GridDelegate.PAD)
+        for r, (text, color) in self.empties.items():
+            y, h = self.rowViewportPosition(r), self.rowHeight(r)
+            if y + h < 0 or y > self.viewport().height():
+                continue
+            rect = QRectF(span[0] + pad, y, span[1] - span[0] - 2 * pad, h)
+            p.setPen(QColor(color))
+            p.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(text, Qt.ElideRight, int(rect.width())))
+        p.end()
 
     def paintEvent(self, e) -> None:
         super().paintEvent(e)
+        self._paint_empties()
         cols = [c for c in range(self.columnCount()) if not self.isColumnHidden(c)]
         if not cols or not self.blocks:
             return
@@ -156,6 +200,75 @@ class BlockTable(QTableWidget):
         p.end()
 
 
+class ColumnsDialog(QDialog):
+    """작업장 표의 열 순서와 숨기기/보이기를 한 번에 정하는 창."""
+
+    def __init__(self, names: list[str], hidden: set[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("열 설정")
+        self.resize(px(440), px(640))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(px(20), px(16), px(20), px(16))
+        hint = QLabel("체크를 끄면 그 열이 숨겨져요. 줄을 끌거나 ▲▼로 순서를 바꾸세요.\n위에 있을수록 표에서 왼쪽에 나와요. 이 컴퓨터에만 적용돼요.")
+        hint.setWordWrap(True)
+        hint.setObjectName("help")
+        lay.addWidget(hint)
+        self.list = QListWidget()
+        self.list.setObjectName("pickList")
+        self.list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.list.setDefaultDropAction(Qt.MoveAction)
+        mid = QHBoxLayout()
+        mid.addWidget(self.list, 1)
+        side = QVBoxLayout()
+        side.addWidget(button("▲ 위로", "", lambda: self._move(-1)))
+        side.addWidget(button("▼ 아래로", "", lambda: self._move(1)))
+        side.addSpacing(px(12))
+        side.addWidget(button("모두 보이기", "", self._show_all))
+        side.addWidget(button("처음대로", "", lambda: self._fill(all_headers(), set()), "순서와 숨긴 열을 처음 상태로"))
+        side.addStretch(1)
+        mid.addLayout(side)
+        lay.addLayout(mid, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(button("저장", "primary", self.accept))
+        row.addWidget(button("취소", "", self.reject))
+        lay.addLayout(row)
+        self._fill(names, hidden)
+
+    def _fill(self, names, hidden) -> None:
+        self.list.clear()
+        for n in names:
+            it = QListWidgetItem(n)
+            it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)   # 다른 줄 '위에' 놓아 덮어쓰지 않게
+            it.setCheckState(Qt.Unchecked if n in hidden else Qt.Checked)
+            self.list.addItem(it)
+
+    def _items(self) -> list[QListWidgetItem]:
+        return [self.list.item(i) for i in range(self.list.count())]
+
+    def _move(self, d: int) -> None:
+        r = self.list.currentRow()
+        if r >= 0 and 0 <= r + d < self.list.count():
+            self.list.insertItem(r + d, self.list.takeItem(r))
+            self.list.setCurrentRow(r + d)
+
+    def _show_all(self) -> None:
+        for it in self._items():
+            it.setCheckState(Qt.Checked)
+
+    def order(self) -> list[str]:
+        return [it.text() for it in self._items()]
+
+    def hidden(self) -> list[str]:
+        return [it.text() for it in self._items() if it.checkState() != Qt.Checked]
+
+    def accept(self) -> None:
+        if len(self.hidden()) == self.list.count():
+            QMessageBox.information(self, "열 설정", "열을 하나 이상은 보이게 해 주세요.")
+            return
+        super().accept()
+
+
 class WorkplaceTab(QWidget):
     changed = Signal()
 
@@ -169,6 +282,9 @@ class WorkplaceTab(QWidget):
         self.selected_cell: tuple[int, int] | None = None  # (컴퓨터 id, 열): 컴퓨터 정보 칸 하나를 고른 경우
         self.worker_names: dict[str | None, str] = {}  # 클라우드 관리자에게만 담당자 표시
         self.agents: dict[int, object] = {}   # 컴퓨터 id → 연결된 실행기 (MAC·공인 IP 표시용)
+        self.agent_list: list = []            # 모든 실행기 (연결 대기 포함): 클라우드 이름·목록용
+        self.cloud_names: dict[str, str] = {}  # LD 기기 번호 → 지금 이름
+        self.live_ids: set[str] = set()        # 지금 LD에 있는 기기 번호
         self._edit_seq = 0     # 내가 바꿀 때마다 +1 (뒤에서 읽어 온 예전 결과를 버리려고)
         self._busy_ops = 0     # 서버에 보내 놓고 답을 기다리는 내 변경 수
 
@@ -224,6 +340,8 @@ class WorkplaceTab(QWidget):
             self.view_group.addButton(vb, i)
             vrow.addWidget(vb)
         vrow.addStretch(1)
+        self.cols_btn = button("열 설정", "", self._open_columns, "열 순서 바꾸기 · 숨기기 · 다시 보이기")
+        vrow.addWidget(self.cols_btn)
         self.view_group.idClicked.connect(self._set_view)
         self.pw_btn = button("비번 보기")
         self.pw_btn.setCheckable(True)
@@ -256,12 +374,12 @@ class WorkplaceTab(QWidget):
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setStretchLastSection(True)
         hh.setDefaultAlignment(Qt.AlignCenter)
-        # 열 제목을 끌어서 순서를 바꿀 수 있다 (컴퓨터 정보 열끼리, 계정 열끼리). 순서는 이 PC에 기억
+        # 열 제목을 끌어서 순서를 자유롭게 바꾸고, 오른쪽 클릭으로 숨길 수 있다. 이 PC에 기억
         hh.setSectionsMovable(True)
         hh.sectionMoved.connect(self._col_moved)
         hh.setContextMenuPolicy(Qt.CustomContextMenu)
         hh.customContextMenuRequested.connect(self._header_menu)
-        hh.setToolTip("열 제목을 끌어서 순서를 바꿀 수 있어요 (번호·상태 열은 고정) · 오른쪽 클릭: 처음 순서로")
+        hh.setToolTip("열 제목을 끌면 순서가 바뀌어요 · 오른쪽 클릭: 숨기기 / 다시 보이기")
         self.table.cellClicked.connect(self._cell_clicked)
         self.table.cellDoubleClicked.connect(self._cell_double_clicked)
         self.table.setMouseTracking(True)
@@ -328,13 +446,13 @@ class WorkplaceTab(QWidget):
                  if self.repo.is_cloud and self.repo.me.is_admin else None)
         return seq, self.repo.list_pcs(), self.repo.list_accounts(), names, self._fetch_agents()
 
-    def _fetch_agents(self) -> dict | None:
-        """연결된 실행기 (번호 설명의 MAC·공인 IP). 못 읽어도 작업장은 그대로 보이게 None."""
+    def _fetch_agents(self) -> list | None:
+        """실행기들 (MAC·공인 IP, LD 클라우드 이름). 못 읽어도 작업장은 그대로 보이게 None."""
         fn = getattr(self.repo, "list_agents", None)
         if fn is None:
             return None
         try:
-            return {a.pc_id: a for a in fn() if a.pc_id}
+            return fn()
         except Exception:
             return None
 
@@ -351,7 +469,10 @@ class WorkplaceTab(QWidget):
         if names is not None:
             self.worker_names = names
         if agents is not None:
-            self.agents = agents
+            self.agents = {a.pc_id: a for a in agents if a.pc_id}
+            self.agent_list = agents
+            self.cloud_names = latest_names(agents)
+            self.live_ids = {cloud_id(d) for d in live_devices(agents, self.cloud_names)}
         self._redraw()
 
     def _show_held(self) -> None:
@@ -462,7 +583,7 @@ class WorkplaceTab(QWidget):
             accs = [self.accs[a] for a in pc.slots if a and a in self.accs]
             if q:
                 mac, ip, _ = self._net(pc)
-                hay = f"{pc.no} {pc.name} {pc.ld_cloud} {pc.anydesk_id} {mac} {ip}".lower() + " ".join(a.search_text() for a in accs)
+                hay = f"{pc.no} {pc.name} {self._cloud(pc)[0]} {pc.anydesk_id} {mac} {ip}".lower() + " ".join(a.search_text() for a in accs)
                 if q not in hay:
                     continue
             if mode == 1 and None not in pc.slots:
@@ -498,13 +619,14 @@ class WorkplaceTab(QWidget):
         self._row_map = []
         r = 0
         blocks = []
+        empties: dict[int, tuple[str, str]] = {}
         for k, pc in enumerate(pcs):
             if True:  # 블록 위 간격 줄
-                gap = QTableWidgetItem("")
-                gap.setFlags(Qt.NoItemFlags)
-                gap.setData(GAP_ROLE, True)
-                t.setItem(r, 0, gap)
-                t.setSpan(r, 0, 1, ncols)
+                for c in range(ncols):   # 칸을 합치지 않는다 (열 순서를 마음대로 바꿔도 되게)
+                    gap = QTableWidgetItem("")
+                    gap.setFlags(Qt.NoItemFlags)
+                    gap.setData(GAP_ROLE, True)
+                    t.setItem(r, c, gap)
                 t.setRowHeight(r, px(14))
                 self._row_map.append(None)
                 r += 1
@@ -517,12 +639,17 @@ class WorkplaceTab(QWidget):
                 if i == 1:
                     pw = pc.anydesk_pw if show_pw else ("●" * 6 if pc.anydesk_pw else "")
                     mac, ip, when = self._net(pc)
-                    for c, v in enumerate([str(pc.no), pc.name, pc.ld_cloud, pc.anydesk_id, pw, mac, ip]):
+                    cloud, cloud_color, cloud_tip = self._cloud(pc)
+                    for c, v in enumerate([str(pc.no), pc.name, cloud, pc.anydesk_id, pw, mac, ip]):
                         it = QTableWidgetItem(v)
                         it.setTextAlignment(Qt.AlignCenter)
                         if c in NET_COLS:
                             it.setToolTip(f"실행기가 알려 준 값이에요 ({when}) · Ctrl+C 복사" if when
                                           else "연결된 실행기가 없어서 모르는 값이에요" if not v else "고정된 MAC · Ctrl+C 복사")
+                        if c == CLOUD_COL:
+                            it.setToolTip(cloud_tip)
+                            if cloud_color:
+                                it.setForeground(QColor(T(cloud_color)))
                         if c in EDIT_COLS:
                             it.setData(REAL_ROLE, getattr(pc, EDIT_COLS[c]))
                             it.setToolTip("더블클릭해서 바로 수정 · Ctrl+C 복사 · Ctrl+V 붙여넣기" if can_edit
@@ -541,10 +668,12 @@ class WorkplaceTab(QWidget):
                     for c in ACC_CHAR:   # 바로 고치기·복사는 "(대표 · 외 1)"을 뺀 진짜 값으로
                         t.item(r, OFF + c).setData(REAL_ROLE, inline_value(acc, inline_target(c)))
                 else:
-                    it = QTableWidgetItem("다른 담당자의 계정 사용 중" if aid else "비어 있음  ·  눌러서 계정 넣기")
-                    it.setForeground(QColor(T("muted") if aid else T("accent_text")))
-                    t.setItem(r, OFF, it)
-                    t.setSpan(r, OFF, 1, len(ACCOUNT_COLUMNS))
+                    empties[r] = ("다른 담당자의 계정 사용 중" if aid else "비어 있음  ·  눌러서 계정 넣기",
+                                  T("muted") if aid else T("accent_text"))
+                    for c in range(OFF, ncols):
+                        it = QTableWidgetItem("")
+                        it.setData(EMPTY_ROLE, True)
+                        t.setItem(r, c, it)
                 # 바로 수정은 컴퓨터 정보 칸(EDIT_COLS)과 캐릭터 칸만
                 for c in range(ncols):
                     it = t.item(r, c)
@@ -557,11 +686,12 @@ class WorkplaceTab(QWidget):
                 for c in PC_INFO_COLS:
                     t.setSpan(start, c, n, 1)
         t.blocks = blocks
+        t.empties = empties
         self._update_active_block()
         cap_widths(t, OFF, self.nav.zoom)
         # 합친 칸(컴퓨터 정보)은 자동 너비 계산에서 빠지므로 글자 길이로 직접 맞춘다
         fm = QFontMetrics(bold)
-        pad = px(GridDelegate.PAD) * 2 + px(10)
+        pad = px(GridDelegate.PAD) * 2 + px(24)
         for c in range(OFF):
             texts = [all_headers()[c]] + [t.item(row, c).text() for row in range(t.rowCount())
                                         if t.item(row, c) and self._row_map[row]]
@@ -586,40 +716,64 @@ class WorkplaceTab(QWidget):
         self._render_cards()
 
     def _apply_view(self) -> None:
-        """보기에 맞춰 열을 숨긴다. 번호·자리·상태는 어느 보기에서나 보인다 (합친 칸이 거기서 시작)."""
-        mode, t = self.view(), self.table
-        for c, name in enumerate(all_headers()):
-            hide = (mode == 1 and c >= OFF and name not in PC_VIEW_ACC) or \
-                   (mode == 2 and c < OFF and name not in ACC_VIEW_PC)
+        """보기에 맞춰, 그리고 직접 숨긴 열을 숨긴다."""
+        mode, t, mine = self.view(), self.table, self._hidden_cols()
+        names = all_headers()
+        by_view = [(mode == 1 and c >= OFF and name not in PC_VIEW_ACC) or
+                   (mode == 2 and c < OFF and name not in ACC_VIEW_PC) for c, name in enumerate(names)]
+        hides = [v or name in mine for v, name in zip(by_view, names)]
+        if all(hides):   # 이 보기에서 볼 열을 모두 숨겨 둔 경우: 빈 표가 되지 않게 보기 기준으로만
+            hides = by_view
+        for c, hide in enumerate(hides):
             if t.isColumnHidden(c) != hide:
                 t.setColumnHidden(c, hide)
+        if self.selected_cell and hides[self.selected_cell[1]]:
+            self.selected_cell = None   # 안 보이는 칸이 골라진 채로 남지 않게
+        n = sum(1 for x in names if x in mine)
+        self.cols_btn.setText(f"열 설정 (숨김 {n})" if n else "열 설정")
 
-    # ---- 열 순서 (작업장 표) ----
-    # 번호(0)·자리(OFF-1)·상태(OFF)는 제자리에 둔다: 합친 칸(빈 줄, '비어 있음')이 그 열에서 시작하기 때문
+    # ---- 열 순서 · 숨기기 (작업장 표) ----
     COL_ORDER_KEY = "work_col_order"
+    COL_HIDDEN_KEY = "work_col_hidden"
 
-    def _movable_groups(self) -> list[range]:
-        return [range(1, OFF - 1), range(OFF + 1, len(all_headers()))]
-
-    def _saved_order(self) -> list[str]:
+    def _names_setting(self, key: str) -> list[str]:
         try:
-            v = json.loads(settings().value(self.COL_ORDER_KEY, "") or "[]")
+            v = json.loads(settings().value(key, "") or "[]")
             return [x for x in v if isinstance(x, str)]
         except (ValueError, TypeError):
             return []
+
+    def _hidden_cols(self) -> set[str]:
+        return set(self._names_setting(self.COL_HIDDEN_KEY))
+
+    def _set_hidden(self, names) -> None:
+        settings().setValue(self.COL_HIDDEN_KEY, json.dumps(list(names), ensure_ascii=False))
+        self._render_cards()
+
+    def _shown_order(self) -> list[str]:
+        """지금 화면의 열 순서 (숨긴 열 포함)."""
+        hh, names = self.table.horizontalHeader(), all_headers()
+        return [names[hh.logicalIndex(v)] for v in range(hh.count())]
+
+    def _open_columns(self) -> None:
+        d = ColumnsDialog(self._shown_order(), self._hidden_cols(), self)
+        if d.exec():
+            settings().setValue(self.COL_ORDER_KEY, json.dumps(d.order(), ensure_ascii=False))
+            self._set_hidden(d.hidden())
+
+    def _saved_order(self) -> list[str]:
+        return self._names_setting(self.COL_ORDER_KEY)
 
     def _apply_col_order(self) -> None:
         """기억해 둔 열 순서(제목 이름)를 지금 열에 적용. 새로 생긴 열은 원래 앞 열 바로 뒤에."""
         hh = self.table.horizontalHeader()
         names = all_headers()
         saved = {n: i for i, n in enumerate(self._saved_order())}
-        want = list(range(len(names)))
-        for g in self._movable_groups():
-            key, prev = {}, -1.0
-            for c in g:
-                prev = float(saved[names[c]]) if names[c] in saved else prev + 0.001
-                key[c] = prev
-            want[g.start:g.stop] = sorted(g, key=lambda c: (key[c], c))
+        key, prev = {}, -1.0
+        for c, name in enumerate(names):
+            prev = float(saved[name]) if name in saved else prev + 0.001
+            key[c] = prev
+        want = sorted(key, key=lambda c: (key[c], c))
         hh.blockSignals(True)
         for v, logical in enumerate(want):
             cur = hh.visualIndex(logical)
@@ -627,28 +781,34 @@ class WorkplaceTab(QWidget):
                 hh.moveSection(cur, v)
         hh.blockSignals(False)
 
-    def _col_moved(self, logical: int, old_v: int, new_v: int) -> None:
-        hh = self.table.horizontalHeader()
-        ok = any(logical in g and new_v in g for g in self._movable_groups())
-        if not ok:   # 다른 묶음으로 넘어가거나 고정 열을 옮기면 되돌림
-            hh.blockSignals(True)
-            hh.moveSection(new_v, old_v)
-            hh.blockSignals(False)
-            self.count_label.setText("번호·자리·상태 열은 고정이고, 컴퓨터 정보 열과 계정 열은 서로 섞을 수 없어요.")
-            return
-        names = all_headers()
-        settings().setValue(self.COL_ORDER_KEY, json.dumps(
-            [names[hh.logicalIndex(v)] for v in range(hh.count())], ensure_ascii=False))
+    def _col_moved(self, *_) -> None:
+        settings().setValue(self.COL_ORDER_KEY, json.dumps(self._shown_order(), ensure_ascii=False))
         self.table.viewport().update()
 
     def _header_menu(self, pos) -> None:
+        hh, names, hidden = self.table.horizontalHeader(), all_headers(), self._hidden_cols()
+        c = hh.logicalIndexAt(pos)
+        gone = [n for n in self._shown_order() if n in hidden]
         m = QMenu(self)
-        a = m.addAction("열 순서 처음대로")
-        a.setEnabled(bool(self._saved_order()))
-        if m.exec(self.table.horizontalHeader().mapToGlobal(pos)) is a:
-            settings().remove(self.COL_ORDER_KEY)
-            self._apply_col_order()
-            self.table.viewport().update()
+        if c >= 0:
+            a = m.addAction(f"'{names[c]}' 열 숨기기", lambda: self._set_hidden([*gone, names[c]]))
+            a.setEnabled(sum(not self.table.isColumnHidden(i) for i in range(len(names))) > 1)
+        back = m.addMenu("숨긴 열 다시 보이기")
+        back.setEnabled(bool(gone))
+        for n in gone:
+            back.addAction(n, lambda n=n: self._set_hidden([x for x in gone if x != n]))
+        if len(gone) > 1:
+            back.addSeparator()
+            back.addAction("모두 보이기", lambda: self._set_hidden([]))
+        m.addSeparator()
+        m.addAction("열 설정...", self._open_columns)
+        m.addAction("열 순서 처음대로", self._reset_order).setEnabled(bool(self._saved_order()))
+        m.exec(hh.mapToGlobal(pos))
+
+    def _reset_order(self) -> None:
+        settings().remove(self.COL_ORDER_KEY)
+        self._apply_col_order()
+        self.table.viewport().update()
 
     def _cell_clicked(self, r: int, c: int) -> None:
         if r >= len(self._row_map) or not self._row_map[r]:
@@ -760,7 +920,8 @@ class WorkplaceTab(QWidget):
         row = self._row_of(pc_id, slot)
         if row >= 0:
             self.select_slot(pc_id, slot)
-            self.table.scrollTo(self.table.model().index(row, 0))
+            self.table.scrollTo(self.table.model().index(row, next(
+                c for c in range(self.table.columnCount()) if not self.table.isColumnHidden(c))))
 
     def _row_of(self, pc_id: int, slot: int) -> int:
         return next((i for i, x in enumerate(self._row_map) if x == (pc_id, slot)), -1)
@@ -805,6 +966,68 @@ class WorkplaceTab(QWidget):
         self._apply_selection()
         self._render_panel()
 
+    # ---- LD클라우드 칸
+    def _can_pick_cloud(self) -> bool:
+        me = self.repo.me
+        return hasattr(self.repo, "set_agent_settings") and bool(me.is_admin or me.can("can_control_pc"))
+
+    def _cloud(self, pc: PC) -> tuple[str, str, str]:
+        """(보일 이름, 글자색 이름 ('' = 보통), 설명). 이름은 LD에서 바뀐 지금 이름으로."""
+        ag = self.agents.get(pc.id)
+        now = now_cloud(((ag.state or {}).get("cfg") or {}).get("cloud") if ag else "", self.cloud_names)
+        want = now_cloud((pc.agent_settings or {}).get("cloud"), self.cloud_names)
+        how = "\n더블클릭해서 바꾸기" if self._can_pick_cloud() else ""
+        short = (lambda x: x.rpartition(" #")[0] or x)
+        if ag and now:
+            tip = f"이 컴퓨터의 실행기가 여는 클라우드 ({self._net(pc)[2]})"
+            if want and cloud_id(want) != cloud_id(now):
+                tip += f"\n'{short(want)}'(으)로 바꾸는 중이에요 (실행기가 켜져 있으면 곧 바뀜)"
+            if ag.online and cloud_id(now) and self.live_ids and cloud_id(now) not in self.live_ids:
+                return f"{WARN} {short(now)}", "danger", ("LD CLOUD 목록에 없는 클라우드예요 (지웠거나 기간이 끝났을 수 있음).\n"
+                                                          "다른 클라우드로 바꿔 주세요.\n\n") + tip + how
+            return short(now), "", tip + how
+        if want:
+            return short(want), "muted", "정해 두기만 한 클라우드예요 (연결된 실행기가 없음)" + how
+        return pc.ld_cloud, "muted", "연결된 실행기가 없어요" + how
+
+    def _pick_cloud(self, pc_id: int) -> None:
+        """이 컴퓨터가 열 LD 클라우드를 목록에서 고른다 (PC 조종의 [컴퓨터별 클라우드 정하기]와 같은 값)."""
+        pc = self._pc(pc_id)
+        devs = live_devices(self.agent_list, self.cloud_names)
+        if pc is None:
+            return
+        if not devs:
+            QMessageBox.information(self, "LD클라우드", "아직 LD 클라우드 목록이 없어요. 실행기가 하나라도 켜지면 목록이 올라와요.")
+            return
+        used = {}
+        for p in self.pcs:
+            ag = self.agents.get(p.id)
+            for c in ((p.agent_settings or {}).get("cloud"), ((ag.state or {}).get("cfg") or {}).get("cloud") if ag else ""):
+                if p.id != pc.id and cloud_id(c):
+                    used[cloud_id(c)] = p
+        ag = self.agents.get(pc.id)
+        cur = cloud_id((pc.agent_settings or {}).get("cloud")
+                       or (((ag.state or {}).get("cfg") or {}).get("cloud") if ag else ""))
+        labels = [d + (f"   ← {used[cloud_id(d)].no}번 컴퓨터" if cloud_id(d) in used else "") for d in devs]
+        at = next((i for i, d in enumerate(devs) if cur and cloud_id(d) == cur), 0)
+        text, ok = QInputDialog.getItem(self, "LD클라우드 정하기", f"{pc.no}번 컴퓨터가 열 클라우드를 고르세요.\n"
+                                        "실행기에 바로 전달되고, 다음에 [시작]하거나 로그인할 때부터 그 클라우드를 열어요.", labels, at, False)
+        if not ok or text not in labels:
+            return
+        new = devs[labels.index(text)]
+        if cloud_id(new) in used:
+            p = used[cloud_id(new)]
+            QMessageBox.warning(self, "같은 클라우드", f"{new.split(' #')[0]} 은(는) {p.no}번 컴퓨터가 쓰고 있어요.\n"
+                                "한 클라우드는 한 컴퓨터에만 정할 수 있어요. 그 컴퓨터를 먼저 다른 클라우드로 바꿔 주세요.")
+            return
+        if cloud_id(new) == cur:
+            return
+        s = dict(pc.agent_settings or {})
+        s["cloud"] = new
+        pc.agent_settings = s
+        self._redraw()
+        self._server("LD클라우드 정하기", self.repo.set_agent_settings, pc.id, s)
+
     def _can_edit_pc(self) -> bool:
         return self.repo.me.can("can_edit_pc")
 
@@ -813,6 +1036,9 @@ class WorkplaceTab(QWidget):
             return
         if c in EDIT_COLS and self._can_edit_pc():
             return  # 칸 안에서 바로 수정 (편집창이 열림)
+        if c == CLOUD_COL and self._can_pick_cloud():
+            self._pick_cloud(self._row_map[r][0])
+            return
         self.open_slot(*self._row_map[r])
 
     def _commit_pc_cell(self, row: int, col: int, text: str) -> None:

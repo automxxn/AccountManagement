@@ -258,6 +258,8 @@ class SheetNav(QObject):
 def cap_widths(table: QTableWidget, offset: int, zoom: float) -> None:
     """내용에 맞춰 너비를 정하되 긴 열(캐릭터, 비고)은 너무 넓어지지 않게."""
     table.resizeColumnsToContents()
+    for c in range(offset, table.columnCount()):   # 칸 안 여백만큼 모자라 끝 글자가 '…'로 잘리지 않게
+        table.setColumnWidth(c, table.columnWidth(c) + px(14))
     for c in ACC_WIDE:
         table.setColumnWidth(offset + c, min(table.columnWidth(offset + c) + 8, px(250 * zoom)))
 

@@ -201,8 +201,48 @@ def now_cloud(c: str | None, names: dict) -> str:
     return f"{names[cid]} #{cid}" if cid in names else (c or "")
 
 
+def _num(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def live_devices(agents: list, names: dict) -> list[str]:
+    """지금 LD CLOUD에 실제로 있는 클라우드만 ('지금 이름 #번호', 번호마다 하나).
+
+    실행기마다 목록을 읽은 때가 달라서 없어진 기기가 남아 있을 수 있다. 그래서
+    - 며칠째 연락 없는 실행기의 목록과, LD에서 확인 못 한 기기(names.unseen)는 뺀다
+    - 전체 목록을 받은 실행기(names.full_at, 26.12.29.2 이상)가 있으면, 같은 LD 계정(목록이 절반 넘게 겹침)의
+      더 예전 목록에만 있는 기기는 없어진 것으로 본다
+    """
+    newest = max((_seen_at(a) for a in agents), default=0.0)
+    rows = []
+    for a in agents:
+        if _seen_at(a) < newest - 3 * 86400:
+            continue
+        info = (a.state or {}).get("names")
+        info = info if isinstance(info, dict) else {}
+        unseen = set(info.get("unseen") or [])
+        later = info.get("later") if isinstance(info.get("later"), dict) else {}
+        devs = {}
+        for d in a.devices:
+            name, cid = _split_cloud(d or "")
+            if name and name != NO_NAME and cid not in unseen:
+                devs.setdefault(cid or name, d)
+        rows.append((_num(info.get("full_at")), devs, later))
+    out = set()
+    for at, devs, later in rows:
+        gone = set()
+        for at2, devs2, _ in rows:
+            if at2 > at and len(devs.keys() & devs2.keys()) * 2 > min(len(devs), len(devs2)):
+                gone |= {c for c in devs.keys() - devs2.keys() if _num(later.get(c)) <= at2}
+        out |= {now_cloud(d, names) for c, d in devs.items() if c not in gone}
+    return sorted(out, key=cloud_sort_key)
+
+
 def update_cloud_combo(combo: QComboBox, devices: list, names: dict) -> None:
-    """열려 있는 고르기 칸: 이름이 바뀐 기기는 새 이름으로, 새 기기는 추가 (고른 것과 직접 쓴 글자는 그대로)."""
+    """열려 있는 고르기 칸: 이름이 바뀐 기기는 새 이름으로, 새 기기는 추가, 없어진 기기는 뺌 (고른 것과 직접 쓴 글자는 그대로)."""
     if combo.view().isVisible():
         return   # 고르는 중이면 다음 차례에
     combo.blockSignals(True)
@@ -219,6 +259,11 @@ def update_cloud_combo(combo: QComboBox, devices: list, names: dict) -> None:
     for d in devices:
         if _split_cloud(d)[1] not in have:
             combo.addItem(d, d)
+    alive, keep = {_split_cloud(d)[1] for d in devices}, _split_cloud(text)[1]
+    for i in reversed(range(combo.count() if devices else 0)):
+        cid = _split_cloud(combo.itemText(i))[1]
+        if cid and cid not in alive and cid != keep:
+            combo.removeItem(i)
     if combo.isEditable():
         new = now_cloud(text, names)
         if new != combo.currentText():
@@ -341,8 +386,7 @@ class AgentSettingsDialog(QDialog):
         self.cloud = QComboBox()
         self.cloud.setEditable(True)
         cur["cloud"] = now_cloud(cur.get("cloud"), names)   # 저장된 건 바꾸기 전 이름일 수 있음
-        items = sorted(set(devices or []) | {now_cloud(d, names) for d in (agent.devices if agent else [])
-                                             if not d.startswith(NO_NAME)}, key=cloud_sort_key)
+        items = list(devices) if devices else live_devices([agent] if agent else [], names)
         if cur["cloud"] and cur["cloud"] not in items:
             items.insert(0, cur["cloud"])
         self.cloud.addItems(items)
@@ -1834,11 +1878,8 @@ class AgentsTab(QWidget):
             QMessageBox.warning(self, "일부 못 함", "\n".join(errors[:15]))
 
     def all_devices(self) -> list:
-        """고를 수 있는 클라우드 (기기 번호마다 하나, 지금 이름으로)."""
-        devs = set()
-        for a in list(self.agents.values()) + list(self.pending):
-            devs.update(now_cloud(d, self.cloud_names) for d in a.devices if d and not d.startswith(NO_NAME))
-        return sorted(devs, key=cloud_sort_key)
+        """고를 수 있는 클라우드: 지금 LD에 있는 것만 (기기 번호마다 하나, 지금 이름으로)."""
+        return live_devices(list(self.agents.values()) + list(self.pending), self.cloud_names)
 
     def _exec_live(self, dlg) -> int:
         """창을 띄우고, 떠 있는 동안 바뀐 클라우드 이름을 창에도 보여 준다."""
