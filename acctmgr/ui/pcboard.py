@@ -5,21 +5,51 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ..models import COMMAND_STATUS, GAMES
 from .charimg import image_menu, images
-from .common import T, button, game_colors, px
+from . import sheet as _sheet
+from .common import T, button, game_colors, px, wheel_only_when_focused
 from .schedlines import COLOR, card_key
 
 CARD_MIN = 170   # 카드 하나의 가장 좁은 폭 (화면 배율 반영 전)
 CARD_SIZES = {0: 200, -1: CARD_MIN, -2: 260}   # 창에 맞춤: 보통 / 작은 카드 / 큰 카드
+FULL_W = 180     # 카드 폭이 이보다 좁아야 하면 그 비율만큼 내용(글자·이미지·여백)을 줄임
+MIN_K = 0.45     # 아무리 줄여도 이만큼까지 (더 좁으면 옆으로 넘김)
 SLOT_IMG = 44  # 자리 이미지 한 변 (화면 배율 반영 전)
 SLOT_ROWS = 2  # 카드마다 자리 칸을 적어도 이만큼 (보이는 컴퓨터 중 가장 많은 자리 수에 맞춰 모든 카드가 같은 높이)
+
+
+def kpx(n: float, k: float) -> int:
+    """화면 배율 + 카드 줄임 비율을 적용한 크기"""
+    return max(1, round(px(n) * k))
+
+
+def fit_box(board: "PcBoard", key: str) -> QComboBox:
+    """한 줄 개수를 정했는데 창이 좁을 때: 카드를 줄여서 다 보일지, 크기 그대로 두고 끌어서 볼지 (이 PC에 기억)."""
+    st = _sheet.settings()
+    box = QComboBox()
+    box.addItem("줄여서 다 보기", "shrink")
+    box.addItem("끌어서 보기", "drag")
+    box.setToolTip("창이 좁아서 카드가 다 안 들어갈 때\n줄여서 다 보기 = 글자와 이미지를 줄여 한 줄에 다 보여요\n"
+                   "끌어서 보기 = 크기는 그대로. 휠 버튼을 누른 채 끌거나 Shift+휠, 아래 막대로 옆을 봐요")
+    box.setCurrentIndex(max(0, box.findData(st.value(key, "shrink"))))
+    board.shrink = box.currentData() == "shrink"
+
+    def changed(_i: int) -> None:
+        _sheet.settings().setValue(key, box.currentData())
+        board.shrink = box.currentData() == "shrink"
+        board._place(force=True)
+
+    box.currentIndexChanged.connect(changed)
+    wheel_only_when_focused(box)
+    box.setVisible(board.fixed_cols > 0)
+    return box
 
 
 def pc_tab_allowed(repo) -> bool:
@@ -132,8 +162,14 @@ class Portrait(QWidget):
         self.empty = True
         self.hint = ""
         self.dim = False
-        self.setFixedSize(px(SLOT_IMG), px(SLOT_IMG))
+        self.k = 1.0
+        self.rescale(1.0)
         self.setCursor(Qt.PointingHandCursor)
+
+    def rescale(self, k: float) -> None:
+        self.k = k
+        self.setFixedSize(kpx(SLOT_IMG, k), kpx(SLOT_IMG, k))
+        self.update()
 
     def set(self, pix, tag: str, empty: bool, hint: str, dim: bool = False) -> None:
         key = (id(pix) if pix is not None else None, tag, empty, hint, dim)
@@ -154,7 +190,7 @@ class Portrait(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)   # 칸을 꽉 채움
-        rad = px(6)
+        rad = kpx(6, self.k)
         path = QPainterPath()
         path.addRoundedRect(r, rad, rad)
         if self.empty:
@@ -174,30 +210,30 @@ class Portrait(QWidget):
                 p.restore()
         if self.pix is None and self.hint:
             f = QFont(self.font())
-            f.setPixelSize(px(16) if len(self.hint) == 1 else px(10))
+            f.setPixelSize(kpx(16, self.k) if len(self.hint) == 1 else kpx(10, self.k))
             p.setFont(f)
             p.setPen(QColor(T("faint")))
             p.drawText(r, Qt.AlignCenter | Qt.TextWordWrap, self.hint)
         if self.tag:                          # A / B / 3 … (아래 왼쪽)
             f = QFont(self.font())
-            f.setPixelSize(px(10))
+            f.setPixelSize(max(7, kpx(10, self.k)))
             f.setBold(True)
             p.setFont(f)
             fm = p.fontMetrics()
-            h = fm.height() + px(2)
-            w = max(h, fm.horizontalAdvance(self.tag) + px(6))
-            box = QRectF(r.left() + px(2), r.bottom() - px(2) - h, w, h)
+            h = fm.height() + kpx(2, self.k)
+            w = max(h, fm.horizontalAdvance(self.tag) + kpx(6, self.k))
+            box = QRectF(r.left() + kpx(2, self.k), r.bottom() - kpx(2, self.k) - h, w, h)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(T("surface")))
-            p.drawRoundedRect(box, px(4), px(4))
+            p.drawRoundedRect(box, kpx(4, self.k), kpx(4, self.k))
             p.setPen(QColor(T("ink")))
             p.drawText(box, Qt.AlignCenter, self.tag)
         p.end()
 
 
-def slot_h() -> int:
+def slot_h(k: float = 1.0) -> int:
     """자리 한 줄 높이 (이미지 + 위아래 여백 + 테두리)"""
-    return px(SLOT_IMG) + px(6) + 2
+    return kpx(SLOT_IMG, k) + 2 * kpx(3, k) + 2
 
 
 class SlotTile(QFrame):
@@ -206,17 +242,15 @@ class SlotTile(QFrame):
     def __init__(self, card: "PcCard", slot: int):
         super().__init__()
         self.setObjectName("cardSlot")
-        self.setFixedHeight(slot_h())
+        self.k = 1.0
         h = QHBoxLayout(self)
-        h.setContentsMargins(px(3), px(3), px(6), px(3))
-        h.setSpacing(px(7))
         self.portrait = Portrait(card, slot)
         h.addWidget(self.portrait, 0, Qt.AlignVCenter)
         col = QVBoxLayout()
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(px(2))
-        top = QHBoxLayout()
-        top.setSpacing(px(5))
+        top = self.top = QHBoxLayout()
+        low = self.low = QHBoxLayout()
         self.use = QLabel()
         self.nick = ElidedLabel("", "cardAcc")
         top.addWidget(self.use, 0, Qt.AlignVCenter)
@@ -224,14 +258,31 @@ class SlotTile(QFrame):
         self.sub = ElidedLabel("", "cardSmall")
         col.addStretch(1)
         col.addLayout(top)
-        col.addWidget(self.sub)
+        low.addWidget(self.sub, 1)
+        col.addLayout(low)
         col.addStretch(1)
         h.addLayout(col, 1)
         self._use = None
+        self.rescale(1.0)
+
+    def rescale(self, k: float) -> None:
+        self.k = k
+        self.setFixedHeight(slot_h(k))
+        self.portrait.rescale(k)
+        self.layout().setContentsMargins(kpx(3, k), kpx(3, k), kpx(6, k), kpx(3, k))
+        self.layout().setSpacing(kpx(7, k))
+        self.top.setSpacing(kpx(5, k))
+        self.low.setSpacing(kpx(4, k))
+        a, b = (self.low, self.top) if k < 0.9 else (self.top, self.low)   # 좁으면 용도 꼬리표를 아랫줄로 (닉네임이 보이게)
+        if a.indexOf(self.use) < 0:
+            b.removeWidget(self.use)
+            a.insertWidget(0, self.use, 0, Qt.AlignVCenter)
+        if self._use is not None:
+            self.set_use(self._use[0])
 
     def set_use(self, use: str | None) -> None:
         """용도(게임) 꼬리표. None = 숨김 (빈 자리), '' = 미정."""
-        key = (use, T("muted"), px(11))     # 테마·화면 배율이 바뀌어도 다시 칠하게
+        key = (use, T("muted"), px(11), self.k)     # 테마·화면 배율이 바뀌어도 다시 칠하게
         if key == self._use:
             return
         self._use = key
@@ -244,7 +295,8 @@ class SlotTile(QFrame):
         else:
             css = f"background:transparent; color:{T('muted')}; border:1px solid {T('input_border')};"
         self.use.setText(use or "미정")
-        self.use.setStyleSheet(css + f"border-radius:{px(7)}px; padding:0 {px(5)}px; font-size:{px(11)}px; font-weight:bold;")
+        self.use.setStyleSheet(css + f"border-radius:{kpx(7, self.k)}px; padding:0 {kpx(5, self.k)}px; "
+                               f"font-size:{max(8, kpx(11, self.k))}px; font-weight:bold;")
         self.use.show()
 
 
@@ -273,13 +325,10 @@ class PcCard(QFrame):
         self.setObjectName("pcCard")
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setMinimumWidth(px(CARD_MIN))
+        self.k = 1.0
+        self.rows = SLOT_ROWS
         v = QVBoxLayout(self)
-        v.setContentsMargins(px(10), px(8), px(10), px(8))
-        v.setSpacing(px(4))
-
-        top = QHBoxLayout()
-        top.setSpacing(px(5))
+        top = self.top = QHBoxLayout()
         self.box = QCheckBox()
         self.box.setToolTip("체크하면 위 버튼(시작·로그인 등)이 이 컴퓨터에도 가요. 카드 아무 데나 눌러도 돼요")
         self.box.toggled.connect(lambda on: board.on_check(self.pc_id, on))
@@ -300,15 +349,12 @@ class PcCard(QFrame):
         slot_area = QWidget()               # 자리 수만큼 한 줄씩 (작은 이미지 + 글)
         self.slot_box = QVBoxLayout(slot_area)
         self.slot_box.setContentsMargins(0, 0, 0, 0)
-        self.slot_box.setSpacing(px(4))
         self.slot_box.setAlignment(Qt.AlignTop)
         self.slot_area = slot_area
-        self.reserve(SLOT_ROWS)
         self.tiles: list[SlotTile] = []
         v.addWidget(slot_area)
 
         self.sched_box = QVBoxLayout()      # 오늘 시간표: 군마다 한 줄 (A ● 08:36~19:38)
-        self.sched_box.setSpacing(px(1))
         self.sched_labels: list[ElidedLabel] = []
         v.addLayout(self.sched_box)
 
@@ -320,7 +366,22 @@ class PcCard(QFrame):
         v.addWidget(self.line)
         self.last = ElidedLabel("", "cardSmall")   # 마지막 명령 · 상태 · 결과 (전체는 툴팁)
         v.addWidget(self.last)
+        self.rescale(board.k, board.card_min())
         self.apply_mode()
+
+    def rescale(self, k: float, min_w: int) -> None:
+        """카드 내용 크기 (1 = 원래 크기). 글자 크기는 현황판 전체 스타일에서 (PcBoard._apply_scale)."""
+        self.k = k
+        self.setMinimumWidth(min_w)
+        self.layout().setContentsMargins(kpx(10, k), kpx(8, k), kpx(10, k), kpx(8, k))
+        self.layout().setSpacing(kpx(4, k))
+        self.top.setSpacing(kpx(5, k))
+        self.slot_box.setSpacing(kpx(4, k))
+        self.sched_box.setSpacing(kpx(1, k))
+        self.set_btn.setText("설정" if k >= 0.75 else "⚙")
+        for t in self.tiles:
+            t.rescale(k)
+        self.reserve(self.rows)
 
     def apply_mode(self) -> None:
         """시간표만 보기: 명령 보내기와 관련된 것(체크·설정·실행기 상태·명령 기록)은 빼고 보기만."""
@@ -385,7 +446,8 @@ class PcCard(QFrame):
 
     def reserve(self, rows: int) -> None:
         """자리 수가 달라도 카드 높이가 같게 rows줄 높이를 잡아 둔다."""
-        h = rows * slot_h() + (rows - 1) * px(4)
+        self.rows = rows
+        h = rows * slot_h(self.k) + (rows - 1) * kpx(4, self.k)
         if self.slot_area.minimumHeight() != h:
             self.slot_area.setMinimumHeight(h)
 
@@ -397,6 +459,7 @@ class PcCard(QFrame):
             t.deleteLater()
         self.tiles = [SlotTile(self, i + 1) for i in range(n)]
         for t in self.tiles:
+            t.rescale(self.k)
             self.slot_box.addWidget(t)
 
 
@@ -466,7 +529,7 @@ class _BoardNav(QObject):
 
 
 class PcBoard(QScrollArea):
-    """카드들을 가로 N칸으로 깔아 둔다 (N은 창 폭에 맞춰. 개수를 정해 두면 그 개수까지만)."""
+    """카드들을 가로 N칸으로 깔아 둔다 (자동 = 창에 들어가는 만큼. 개수를 정하면 항상 그 개수: 줄여서 다 보이거나, 크기 그대로 두고 끌어서 봄)."""
 
     def __init__(self, tab, mode: str = "control"):
         super().__init__()
@@ -484,7 +547,14 @@ class PcBoard(QScrollArea):
         self.setWidget(host)
         self.cards: dict[int, PcCard] = {}
         self.order: list[int] = []
-        self.fixed_cols = 0      # 0 이하 = 창에 맞춤 (CARD_SIZES), 1 이상 = 한 줄에 최대 그 개수
+        self.fixed_cols = 0      # 0 이하 = 창에 맞춤 (CARD_SIZES), 1 이상 = 한 줄에 항상 그 개수
+        self.shrink = True       # 개수를 정했는데 창이 좁으면: 카드를 줄임 / (False) 크기 그대로 두고 옆으로 끌기
+        self.k = 1.0             # 지금 카드 줄임 비율
+        self._style_key = None
+        self._late = QTimer(self)      # 창을 끄는 동안 매번 다시 그리지 않게
+        self._late.setSingleShot(True)
+        self._late.setInterval(40)
+        self._late.timeout.connect(self._place)
         self._cols = 0
         self.current: int | None = None
         self.nav = _BoardNav(self)
@@ -498,10 +568,53 @@ class PcBoard(QScrollArea):
 
     # ------------------------------------------------------------ 배치
     def cols(self) -> int:
-        sp = self.grid.spacing()
-        w = self.viewport().width() - px(4)
-        fit = max(1, (w + sp) // (px(CARD_SIZES.get(self.fixed_cols, CARD_MIN)) + sp))
-        return min(self.fixed_cols, fit) if self.fixed_cols > 0 else fit   # 개수를 정해도 창 밖으로 넘치지는 않게
+        if self.fixed_cols > 0:
+            return self.fixed_cols
+        sp = px(10)
+        return max(1, (self._room() + sp) // (px(CARD_SIZES.get(self.fixed_cols, CARD_MIN)) + sp))
+
+    def _room(self) -> int:
+        """카드를 놓을 폭. 세로 막대 자리는 늘 빼 둠 (막대가 생겼다 없어졌다 하며 크기가 흔들리지 않게)."""
+        return self.contentsRect().width() - self.verticalScrollBar().sizeHint().width() - px(4)
+
+    def _scale(self, n: int) -> float:
+        if self.fixed_cols <= 0 or not self.shrink:
+            return 1.0
+        k = self._room() / (n * px(FULL_W) + (n - 1) * px(10))
+        return max(MIN_K, min(1.0, int(k * 50) / 50))
+
+    def card_min(self) -> int:
+        return px(CARD_MIN) if self.k >= 1 else kpx(FULL_W * 0.92, self.k)   # 반올림으로 몇 픽셀 넘치지 않게 여유 (남는 폭은 나눠 채움)
+
+    def _apply_scale(self, k: float) -> None:
+        key = (k, px(100))
+        if key == self._style_key:
+            return
+        self._style_key, self.k = key, k
+        self.grid.setSpacing(kpx(10, k))
+        css = ""
+        if k < 1:
+            def f(n):
+                return max(9, kpx(n, k))
+            c = "QFrame#pcCard "
+            css = (f"{c}QLabel {{ font-size: {f(13)}px; }} {c}QLabel#cardNo {{ font-size: {f(15)}px; }} "
+                   f"{c}QLabel#cardName {{ font-size: {f(14)}px; }} {c}QLabel#cardAcc {{ font-size: {f(13)}px; }} "
+                   f"{c}QLabel#cardSmall, {c}QLabel#cardSched {{ font-size: {f(12)}px; }} "
+                   f"{c}QPushButton#cardBtn {{ font-size: {f(13)}px; padding: {kpx(2, k)}px {kpx(6, k)}px; }} "
+                   f"{c}QCheckBox {{ spacing: 0px; }} "
+                   f"{c}QCheckBox::indicator {{ width: {kpx(16, k)}px; height: {kpx(16, k)}px; }}")
+        self.widget().setStyleSheet(css)
+        for card in self.cards.values():
+            card.rescale(k, self.card_min())
+
+    def _reserve(self) -> None:
+        """같은 줄의 카드끼리 높이를 맞춤 (자리가 많은 컴퓨터가 있는 줄만 높아짐)."""
+        n = max(1, self._cols)
+        for i in range(0, len(self.order), n):
+            row = [self.cards[p] for p in self.order[i:i + n]]
+            rows = max([SLOT_ROWS] + [len(c.tiles) for c in row])
+            for c in row:
+                c.reserve(rows)
 
     def set_fixed_cols(self, n: int) -> None:
         self.fixed_cols = n
@@ -509,6 +622,7 @@ class PcBoard(QScrollArea):
 
     def _place(self, force: bool = False) -> None:
         n = self.cols()
+        self._apply_scale(self._scale(n))
         if n == self._cols and not force:
             return
         old = max(self._cols, 1)
@@ -519,10 +633,11 @@ class PcBoard(QScrollArea):
             self.grid.setColumnStretch(c, 1 if c < n else 0)
         for i, pid in enumerate(self.order):
             self.grid.addWidget(self.cards[pid], i // n, i % n, Qt.AlignTop)   # 높이가 달라도 위쪽에 맞춤
+        self._reserve()
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
-        self._place()
+        self._late.start()
 
     def set_pcs(self, ids: list[int]) -> None:
         if ids == self.order:
@@ -584,10 +699,8 @@ class PcBoard(QScrollArea):
         lines_of = getattr(tab, "sched_lines", None) if self.mode != "control" else None   # PC 조종만 = 시간표 줄 없음
         all_lines = {pc.id: lines_of(pc) for pc in pcs} if lines_of else {}
         sched_rows = max((len(x) for x in all_lines.values()), default=0)
-        slot_rows = max([SLOT_ROWS] + [len(pc.slots) for pc in pcs])
         for pc in pcs:
             card = self.cards[pc.id]
-            card.reserve(slot_rows)
             card.no.setText(f"{pc.no:02d}" if isinstance(pc.no, int) else str(pc.no))
             card.name.setText(pc.name)
             card.name.setToolTip(pc.name)
@@ -704,6 +817,7 @@ class PcBoard(QScrollArea):
                 _color(card.last, "faint")
             card.set_checked(pc.id in tab.checked and self.mode != "schedule")   # 시간표만 보기에서는 체크 표시 안 함
             card.set_current(pc.id == tab.current_pc)
+        self._reserve()
         return counts
 
 

@@ -991,7 +991,7 @@ class WorkplaceTab(QWidget):
         return pc.ld_cloud, "muted", "연결된 실행기가 없어요" + how
 
     def _pick_cloud(self, pc_id: int) -> None:
-        """이 컴퓨터가 열 LD 클라우드를 목록에서 고른다 (PC 조종의 [컴퓨터별 클라우드 정하기]와 같은 값)."""
+        """이 컴퓨터가 열 LD 클라우드를 목록에서 고른다 (PC 조종의 [클라우드 지정]와 같은 값)."""
         pc = self._pc(pc_id)
         devs = live_devices(self.agent_list, self.cloud_names)
         if pc is None:

@@ -28,7 +28,7 @@ from ..db import RepoError
 from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
-from .pcboard import PcBoard, pc_tab_allowed
+from .pcboard import PcBoard, fit_box, pc_tab_allowed
 from .schedlines import CATCH_ORDERS, best_sessions, card_key, catchup_plan, late_counts, pc_lines
 from .schedviews import PatternView, WeekView
 from .tasks import TaskPanel
@@ -681,9 +681,9 @@ class BoardView(QWidget):
         wheel_only_when_focused(self.grp)
         stat_bar, self.status_group = chip_bar(["전체", "접속할 시간", "접속할 시간 아님", "처리 지연"], self.refresh)
         self.cols = QComboBox()
-        self.cols.addItem("창에 맞춤", 0)
+        self.cols.addItem("자동", 0)
         for n in range(2, 11):
-            self.cols.addItem(f"최대 {n}개", n)
+            self.cols.addItem(f"{n}개", n)
         try:
             want = int(_sheet.settings().value("sched_board_cols", 0) or 0)
         except (TypeError, ValueError):
@@ -691,8 +691,11 @@ class BoardView(QWidget):
         self.cols.setCurrentIndex(max(0, self.cols.findData(want)))
         self.cols.currentIndexChanged.connect(self._set_cols)
         wheel_only_when_focused(self.cols)
-        self.cols.setToolTip("현황판 한 줄에 카드를 몇 개씩 놓을지 (개수를 골라도 창이 좁으면 알아서 줄여요). 이 PC에 기억해요")
-        row.addWidget(group("한 줄에", self.cols))
+        self.cols.setToolTip("현황판 한 줄에 카드를 몇 개씩 놓을지 (자동 = 창에 들어가는 만큼). 이 PC에 기억해요")
+        self.board = PcBoard(self, mode="schedule")
+        self.board.fixed_cols = self.cols.currentData() or 0
+        self.fit = fit_box(self.board, "sched_board_fit")
+        row.addWidget(group("한 줄에", self.cols, self.fit))
         row.addWidget(group("군", self.grp))
         row.addWidget(stat_bar)
         lay.addWidget(top)
@@ -700,8 +703,6 @@ class BoardView(QWidget):
         self.legend.setTextFormat(Qt.RichText)
         self.legend.setWordWrap(True)
         lay.addWidget(self.legend)
-        self.board = PcBoard(self, mode="schedule")
-        self.board.fixed_cols = self.cols.currentData() or 0
         lay.addWidget(self.board, 1)
         self.detail = QLabel("카드를 누르면 그 컴퓨터의 오늘 일정과 자리 계정이 여기에 보여요.")
         self.detail.setObjectName("hintBox")
@@ -781,6 +782,7 @@ class BoardView(QWidget):
         n = self.cols.currentData() or 0
         _sheet.settings().setValue("sched_board_cols", n)
         self.board.set_fixed_cols(n)
+        self.fit.setVisible(n > 0)
 
     def refresh(self) -> None:
         S = self.tab.S

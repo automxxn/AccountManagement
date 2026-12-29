@@ -30,7 +30,7 @@ from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
 from .pcaccounts import PcAccounts
-from .pcboard import PcBoard
+from .pcboard import PcBoard, fit_box
 from .schedlines import best_sessions, card_key, late_counts, pc_lines
 from .tasks import TaskPanel
 from .. import schedule as E
@@ -935,7 +935,7 @@ class AgentsTab(QWidget):
         hint = ("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
                       "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [다른 자리] = 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
 
-        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 창 폭에 들어가는 만큼 한 줄에 채워서 현황판 자리를 넓게
+        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 창 폭에 맞춰 한 줄에 4·3·2칸, 모든 칸은 같은 크기
         def send(kind: str, text: str = "", kind_style: str = "", tip: str = ""):
             return button(text or AGENT_KINDS[kind], kind_style, lambda _=False, k=kind: self._send_checked(k), tip)
 
@@ -949,11 +949,11 @@ class AgentsTab(QWidget):
         more_menu = QMenu(more)
         more_menu.aboutToShow.connect(lambda menu=more_menu: self._fill_slot_menu(menu))   # 자리 수가 바뀔 수 있어서 열 때마다 채움
         more.setMenu(more_menu)
-        ld_block = block("LD CLOUD", send("start"), send("restart"), send("close"), "|",
+        ld_block = block("LD CLOUD", send("start"), send("restart"), send("close"),
                          send("stop", "중지", "danger", "하던 작업을 멈추고 기다리는 명령을 취소해요"),
                          icon="ld", tone="ld", tip="클라우드 열기·재시작·닫기, 하던 작업 중지")
-        login_block = block("로그인", send("login_a", kind_style="primary", tip="그 컴퓨터 1자리 계정으로 로그인"),
-                            send("login_b", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), more,
+        login_block = block("로그인", send("login_a", "A", kind_style="primary", tip="그 컴퓨터 1자리 계정으로 로그인"),
+                            send("login_b", "B", kind_style="primary", tip="그 컴퓨터 2자리 계정으로 로그인"), more,
                             icon="ld", tone="ld", tip="LD CLOUD에 그 컴퓨터 자리 계정으로 로그인 (A = 1자리, B = 2자리)")
 
         amp = []
@@ -969,7 +969,7 @@ class AgentsTab(QWidget):
                    "메모리 정리 = Mem Reduct의 [메모리 정리] 버튼과 같은 정리예요. Mem Reduct가 꺼져 있어도 돼요 (10~30초)\n"
                    "실행기 26.12.3.1부터 돼요")
         mem_block = block("Mem Reduct", send("memreduct_run", "실행", tip=mem_tip),
-                          send("memreduct_clean", "메모리 정리", tip=mem_tip),
+                          send("memreduct_clean", "정리", tip=mem_tip),
                           send("memreduct_stop", "종료", tip=mem_tip), icon="mem", tone="mem", tip=mem_tip)
         msw_tip = (f"그 컴퓨터에 깔린 메이플스토리 월드 PC 버전 (LD CLOUD와 따로)\n실행기 {MSW_VERSION}부터 돼요")
         msw_login = button("로그인", "primary", None, "MSW를 켜고, 브라우저에 뜬 로그인 페이지에 그 자리 계정을 넣어 로그인해요\n"
@@ -977,7 +977,7 @@ class AgentsTab(QWidget):
         msw_menu = QMenu(msw_login)
         msw_menu.aboutToShow.connect(lambda menu=msw_menu: self._fill_slot_menu(menu, "msw_login", 1))
         msw_login.setMenu(msw_menu)
-        msw_block = block("MSW (PC 버전)", send("msw_run", "실행", tip=msw_tip), send("msw_stop", "종료", tip="msw.exe를 바로 꺼요"),
+        msw_block = block("MSW", send("msw_run", "실행", tip=msw_tip), send("msw_stop", "종료", tip="msw.exe를 바로 꺼요"),
                           msw_login, icon="msw", tone="msw", tip=msw_tip)
         wb = button("창", "", None, "체크한 컴퓨터의 실행기 창을 화면에 띄우거나 트레이로 보내요 (그 PC에 들어가지 않아도 돼요)")
         wm = QMenu(wb)
@@ -997,9 +997,9 @@ class AgentsTab(QWidget):
 
         set_block = block(
             "실행기 설정",
-            button("컴퓨터별 클라우드 정하기", "primary", self._clouds,
+            button("클라우드 지정", "primary", self._clouds,
                    "컴퓨터마다 LD 클라우드를 목록에서 골라요. 그 클라우드를 여는 실행기가 켜지면 자동으로 연결돼요"),
-            button("여러 대 같은 설정", "", self._bulk_settings,
+            button("같은 설정", "", self._bulk_settings,
                    "체크한 컴퓨터들의 실행기 설정을 한 번에 똑같이 바꿔요 (열 클라우드는 제외)"),
             icon="settings", tip="한 대씩 바꾸려면 표 오른쪽 [설정]")
         manage = []
@@ -1011,8 +1011,9 @@ class AgentsTab(QWidget):
             manage.append(button("실행기 초기화", "danger", self._reset_checked,
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
         manage_block = block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결") if manage else None
-        self.cmd_grid = BlockRows([sel_block, ld_block, login_block, msw_block, amp_block, map_block, mem_block,
-                                   launcher, pc_block, manage_block, set_block], spacing=px(6))
+        self.cmd_grid = BlockRows([sel_block, ld_block, login_block, msw_block,      # 게임
+                                   amp_block, map_block, mem_block, pc_block,           # 프로그램 · 컴퓨터
+                                   launcher, set_block, manage_block], spacing=px(6))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
@@ -1194,12 +1195,11 @@ class AgentsTab(QWidget):
         self.view_labels = (lt, lb)
         self.view_switch.toggled.connect(self._set_view)
         self.cols_box = QComboBox()
-        self.cols_box.setToolTip("창에 맞춤 = 창 크기를 바꾸면 한 줄에 들어가는 만큼 저절로 맞춰요\n"
-                                 "최대 N개 = 그 개수까지만 놓고, 창이 좁으면 알아서 줄여요")
-        for text, v in (("창에 맞춤", 0), ("창에 맞춤 · 작은 카드", -1), ("창에 맞춤 · 큰 카드", -2)):
+        self.cols_box.setToolTip("자동 = 창에 들어가는 만큼 알아서 놓아요\nN개 = 창 크기와 상관없이 한 줄에 항상 그 개수")
+        for text, v in (("자동", 0), ("자동 · 작게", -1), ("자동 · 크게", -2)):
             self.cols_box.addItem(text, v)
         for n in range(2, 11):
-            self.cols_box.addItem(f"최대 {n}개", n)
+            self.cols_box.addItem(f"{n}개", n)
         try:
             want = int(st.value("pc_board_cols", 0) or 0)
         except (TypeError, ValueError):
@@ -1208,7 +1208,8 @@ class AgentsTab(QWidget):
         self.board.fixed_cols = self.cols_box.currentData() or 0
         self.cols_box.currentIndexChanged.connect(self._set_cols)
         wheel_only_when_focused(self.cols_box)
-        self.cols_group = group("한 줄에", self.cols_box)
+        self.fit_box = fit_box(self.board, "pc_board_fit")
+        self.cols_group = group("한 줄에", self.cols_box, self.fit_box)
         lay.addWidget(page_header("PC 조종", "LD CLOUD 실행기에 명령을 보내고 상태를 봐요",
                                   [group(lt, self.view_switch, lb, spacing=px(8)), self.cols_group,
                                    button("새로고침", "", self.refresh)]))
@@ -1682,6 +1683,7 @@ class AgentsTab(QWidget):
         n = self.cols_box.currentData() or 0
         _sheet.settings().setValue("pc_board_cols", n)
         self.board.set_fixed_cols(n)
+        self.fit_box.setVisible(n > 0)
 
     def _card_check(self, pc_id: int, on: bool) -> None:
         """카드에서 체크 → 표의 체크칸도 같이."""
@@ -1757,7 +1759,7 @@ class AgentsTab(QWidget):
 
     def _sel_text(self) -> str:
         n = len(getattr(self, "checked", ()))
-        return f"{n}대 체크함" if n else "체크 안 함 (고른 1대)"
+        return f"{n}대 체크함" if n else "고른 1대만"
 
     def _fill_amp_menu(self, kind: str, m: QMenu) -> None:
         m.clear()
@@ -1918,7 +1920,7 @@ class AgentsTab(QWidget):
         if QMessageBox.question(
                 self, "실행기 초기화",
                 f"{len(targets)}대의 정한 클라우드를 지우고, 연결된 실행기 {len(linked)}개를 떼어낼까요?\n\n{lines}\n\n"
-                "떼어낸 실행기는 연결 대기로 돌아가요. 그다음 [컴퓨터별 클라우드 정하기]로 다시 정하거나 "
+                "떼어낸 실행기는 연결 대기로 돌아가요. 그다음 [클라우드 지정]로 다시 정하거나 "
                 "연결 대기에서 직접 [연결]하세요.") != QMessageBox.Yes:
             return
         errors = []
@@ -2081,7 +2083,7 @@ class AgentsTab(QWidget):
             self.pend.setItem(r, 1, _item(ag.version))
             opens = self._opens(ag)
             oc = _item(opens or "(정해지지 않음)")
-            oc.setToolTip("그 PC 실행기가 여는 클라우드예요. [컴퓨터별 클라우드 정하기]에서 이 클라우드를 정해 둔 컴퓨터가 있으면 "
+            oc.setToolTip("그 PC 실행기가 여는 클라우드예요. [클라우드 지정]에서 이 클라우드를 정해 둔 컴퓨터가 있으면 "
                           "자동으로 연결돼요.\n" + (self._why.get(ag.user_id) or ""))
             if not opens:
                 oc.setForeground(QColor(T("muted")))

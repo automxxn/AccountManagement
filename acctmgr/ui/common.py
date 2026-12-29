@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import Property, QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QGridLayout,
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton,
     QSizePolicy, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QToolTip, QVBoxLayout, QWidget,
@@ -265,6 +266,7 @@ QFrame#vline {{ background: {c['line']}; max-width: 1px; min-width: 1px; border:
 QFrame#cmdBlock {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: 10px; }}
 QFrame#cmdBlock[main="true"] {{ border-color: {c['accent_line']}; }}
 QFrame#cmdBlock QFrame#vline {{ margin: {p(3)}px 0; }}
+QFrame#cmdBlock QPushButton {{ padding: {p(6)}px {p(6)}px; }}
 QLabel#cmdTitle {{ font-weight: bold; font-size: {p(13)}px; }}
 QFrame#cmdBlock[main="true"] QLabel#cmdTitle {{ color: {c['accent_text']}; }}
 {_tone_rules()}
@@ -930,6 +932,7 @@ def block(title: str, *widgets, tip: str = "", main: bool = False, icon: str = "
     if icon:
         ic = QLabel()
         ic.setObjectName("cmdIcon")
+        ic.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)   # 남는 폭에 늘어나 이름이 밀리지 않게
         ic.setProperty("icon_key", icon)
         _set_block_icon(ic)
         if tip:
@@ -954,50 +957,52 @@ def block(title: str, *widgets, tip: str = "", main: bool = False, icon: str = "
 
 
 class BlockRows(QWidget):
-    """버튼 묶음을 순서대로 한 줄에 들어가는 만큼 채워 깐다 (줄 수를 가장 적게). 줄마다 남는 폭은 나눠 가져서 양 끝이 맞는다."""
+    """버튼 묶음을 바둑판처럼: 모든 칸이 같은 크기, 한 줄에 들어가는 만큼 (최대 max_cols칸).
+    이름 자리 폭도 모두 같고 버튼은 칸을 똑같이 나눠 채워서 가로세로 줄이 맞는다."""
 
-    def __init__(self, blocks, spacing: int = 6):
+    def __init__(self, blocks, max_cols: int = 4, spacing: int = 6):
         super().__init__()
         self.blocks = [b for b in blocks if b is not None]
-        self.sp = spacing
-        self._rows = None      # (줄마다 묶음 번호, 묶음 폭)
-        self._boxes: list[QHBoxLayout] = []
-        self.col = QVBoxLayout(self)
-        self.col.setContentsMargins(0, 0, 0, 0)
-        self.col.setSpacing(spacing)
+        self.max_cols = max_cols
+        self._cols = 0
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(spacing)
         for b in self.blocks:
-            b.layout().addStretch(1)      # 버튼은 왼쪽부터, 남는 자리는 오른쪽
             b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            lay = b.layout()
+            lay.setSpacing(px(4))
+            for i in range(lay.count()):
+                w = lay.itemAt(i).widget()
+                if isinstance(w, QPushButton):
+                    w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                    lay.setStretch(i, 1)
+            if not b.findChildren(QPushButton):
+                lay.addStretch(1)      # 버튼이 없는 칸은 왼쪽부터
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
     def relayout(self, force: bool = False) -> None:
-        ws = [b.sizeHint().width() for b in self.blocks]
-        if not ws:
+        if not self.blocks:
             return
-        self.setMinimumWidth(max(ws))
-        rows, used = [[]], 0
-        for i, w in enumerate(ws):
-            if rows[-1] and used + self.sp + w > self.width():
-                rows.append([])
-                used = 0
-            used += w + (self.sp if rows[-1] else 0)
-            rows[-1].append(i)
-        if (rows, ws) == self._rows:   # 몇 초마다 불려도 바뀐 게 없으면 그대로 (깜빡이지 않게)
+        labs = [lab for b in self.blocks for lab in b.findChildren(QLabel, "cmdTitle")]
+        tw = max(lab.fontMetrics().horizontalAdvance(lab.text()) for lab in labs) + px(4)
+        for lab in labs:
+            if lab.minimumWidth() != tw or lab.maximumWidth() != tw:
+                lab.setFixedWidth(tw)
+        need = max(b.minimumSizeHint().width() for b in self.blocks)
+        self.setMinimumWidth(need)
+        sp = self.grid.spacing()
+        n = max(1, min(self.max_cols, len(self.blocks), (self.width() + sp) // (need + sp)))
+        if n == self._cols and not force:
             return
-        self._rows = (rows, ws)
-        for box in self._boxes:
-            for b in self.blocks:
-                box.removeWidget(b)
-            self.col.removeItem(box)
-            box.deleteLater()
-        self._boxes = []
-        for row in rows:
-            box = QHBoxLayout()
-            box.setSpacing(self.sp)
-            for i in row:
-                box.addWidget(self.blocks[i], ws[i])
-            self.col.addLayout(box)
-            self._boxes.append(box)
+        self._cols = n
+        for b in self.blocks:
+            self.grid.removeWidget(b)
+        for c in range(self.max_cols):
+            self.grid.setColumnStretch(c, 1 if c < n else 0)
+            self.grid.setColumnMinimumWidth(c, need if c < n else 0)
+        for i, b in enumerate(self.blocks):
+            self.grid.addWidget(b, i // n, i % n)
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
