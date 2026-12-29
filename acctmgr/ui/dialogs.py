@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..db import Repository, RepoError
-from ..models import GAMES, PC, PROVIDERS, Account, Ban, Character, join_level_job, split_level_job
+from ..models import GAMES, PC, PROVIDERS, Account, Ban, Character, format_phone, join_level_job, split_level_job
 from .charimg import image_menu, images
 from .common import T, copy_text, muted, px, style_table
 
@@ -362,7 +362,9 @@ class AccountDialog(QDialog):
         form = QFormLayout()
         self.worker = None  # 담당 근무자 개념은 없앰
         self.owner = QLineEdit(a.owner)
-        self.contact = QLineEdit(a.contact)
+        self.contact = QLineEdit(format_phone(a.contact))
+        self.contact.setPlaceholderText("숫자만 넣어도 010-1234-5678로 바뀌어요")
+        self.contact.editingFinished.connect(lambda: self.contact.setText(format_phone(self.contact.text())))
         self.provider = QComboBox()
         self.provider.setEditable(True)
         self.provider.addItems(PROVIDERS)
@@ -463,7 +465,7 @@ class AccountDialog(QDialog):
         if self.worker:
             a.worker_id = self.worker.currentData()
         a.owner = self.owner.text()
-        a.contact = self.contact.text()
+        a.contact = format_phone(self.contact.text())
         a.provider = self.provider.currentText().strip()
         a.login_id = self.login.text()
         a.password = self.pw.text()

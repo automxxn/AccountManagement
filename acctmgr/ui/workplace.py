@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from .. import logsetup
 from ..db import RepoError
-from ..models import GAMES, PC, PROVIDERS, Account, Location, place_violation
+from ..models import GAMES, PC, PROVIDERS, Account, Location, format_phone, place_violation
 from .common import (
     NO_USE, WARN, FlowLayout, GridDelegate, StatCard, T, badge, button, confirm_banned_game, copy_text, game_colors, label, muted,
     page_header, px, run_safely, style_table, use_chips, vline,
@@ -1077,7 +1077,7 @@ class WorkplaceTab(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
         rows = [("아이디", a.login_id, a.login_id), ("비밀번호", "●" * 8 if a.password else "", a.password),
-                ("연락처", a.contact, None), ("메월코드", a.tag, None),
+                ("연락처", format_phone(a.contact), None), ("메월코드", a.tag, None),
                 ("보안", " · ".join(x for x, on in (("OTP 있음", a.has_otp), ("지정PC", a.fixed_pc)) if on) or "없음", None),
                 ] + [(g, a.char_summary(g), None) for g in GAMES]
         if a.note:
@@ -1231,7 +1231,7 @@ class WorkplaceTab(QWidget):
             lab.setStyleSheet("background: transparent;")
             return lab
 
-        owner = html.escape(a.owner or a.contact or "(명의자 없음)")
+        owner = html.escape(a.owner or format_phone(a.contact) or "(명의자 없음)")
         lay.addWidget(rich(f"<span style='color:{ink}; font-weight:bold'>{owner}</span>&nbsp;&nbsp;"
                            f"<span style='color:{sub}'>[{html.escape(a.provider)}]</span>&nbsp;"
                            f"<span style='color:{ink}'>{html.escape(a.login_id)}</span>"))

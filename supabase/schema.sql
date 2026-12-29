@@ -1437,7 +1437,8 @@ alter table public.pc_commands add constraint pc_commands_kind_check check (kind
                                         'window_show', 'window_hide', 'memreduct_run', 'memreduct_clean', 'memreduct_stop',
                                         'login_slot',     -- login_slot: arg = 자리 번호 (3자리부터 로그인)
                                         'pc_reboot',      -- pc_reboot: 그 컴퓨터를 15초 뒤 다시 시작 (실행기 26.12.8.2부터)
-                                        'set_wallpaper')); -- set_wallpaper: arg = '번호|IP' → 검은 바탕 바탕화면 (실행기 26.12.8.3부터)
+                                        'set_wallpaper',  -- set_wallpaper: arg = '번호|IP' → 검은 바탕 바탕화면 (실행기 26.12.8.3부터)
+                                        'msw_run', 'msw_stop', 'msw_login')); -- MSW PC 버전. msw_login: arg = 자리 번호 (실행기 26.12.29.1부터)
 
 -- LD 클라우드 표기 '이름 #ID' 나누기
 create or replace function public._cloud_id(c text) returns text

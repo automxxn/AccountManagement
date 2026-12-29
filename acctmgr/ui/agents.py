@@ -49,6 +49,7 @@ MAX_SLOT_SETTING = 10      # 실행기가 자리별 설정(로그인 전 재시�
 SLOT3_VERSION = "26.12.7.1"        # 3자리부터 계정을 받는 실행기
 SLOT_SETTING_VERSION = "26.12.8.2"  # 3자리부터 재시작·단축키, '실행기에 들어 있음' 확인
 REBOOT_VERSION = "26.12.8.2"        # PC 재부팅 명령을 아는 실행기
+MSW_VERSION = "26.12.29.1"        # MSW PC 버전 실행·종료·로그인을 아는 실행기
 WALLPAPER_VERSION = "26.12.8.3"     # 바탕화면 만들기를 아는 실행기
 
 
@@ -297,6 +298,8 @@ def kind_label(kind: str, arg: str = "") -> str:
     """'AMP 실행' + 게임 → 'AMP 실행 (메랜)', 자리 로그인 + '3' → '3자리 로그인'"""
     if kind == "login_slot" and arg:
         return f"{arg}자리 로그인"
+    if kind == "msw_login" and arg:
+        return f"MSW {arg}자리 로그인"
     if kind == "set_wallpaper" and arg:   # arg = '번호|IP'
         return f"바탕화면 만들기 (PC {arg.split('|')[0]})"
     name = AGENT_KINDS.get(kind, kind)
@@ -925,6 +928,14 @@ class AgentsTab(QWidget):
         mem_block = block("Mem Reduct", send("memreduct_run", "실행", tip=mem_tip),
                           send("memreduct_clean", "메모리 정리", tip=mem_tip),
                           send("memreduct_stop", "종료", tip=mem_tip), icon="mem", tone="mem", tip=mem_tip)
+        msw_tip = (f"그 컴퓨터에 깔린 메이플스토리 월드 PC 버전 (LD CLOUD와 따로)\n실행기 {MSW_VERSION}부터 돼요")
+        msw_login = button("로그인", "primary", None, "MSW를 켜고, 브라우저에 뜬 로그인 페이지에 그 자리 계정을 넣어 로그인해요\n"
+                           f"봇 확인이나 추가 인증이 나오면 멈춰요 · 실행기 {MSW_VERSION}부터 돼요")
+        msw_menu = QMenu(msw_login)
+        msw_menu.aboutToShow.connect(lambda menu=msw_menu: self._fill_slot_menu(menu, "msw_login", 1))
+        msw_login.setMenu(msw_menu)
+        msw_block = block("MSW (PC 버전)", send("msw_run", "실행", tip=msw_tip), send("msw_stop", "종료", tip="msw.exe를 바로 꺼요"),
+                          msw_login, icon="msw", tone="msw", tip=msw_tip)
         wb = button("창", "", None, "체크한 컴퓨터의 실행기 창을 화면에 띄우거나 트레이로 보내요 (그 PC에 들어가지 않아도 돼요)")
         wm = QMenu(wb)
         wm.addAction("창 열기 (화면에 띄우기)", lambda: self._send_checked("window_show"))
@@ -957,9 +968,9 @@ class AgentsTab(QWidget):
             manage.append(button("실행기 초기화", "danger", self._reset_checked,
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
         manage_block = block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결") if manage else None
-        # 두 칸씩 짝: 보낼 컴퓨터/컴퓨터 · LD CLOUD/로그인 · AMP/MAP · Mem Reduct/실행기 · 연결 관리/실행기 설정
+        # 두 칸씩 짝: 보낼 컴퓨터/컴퓨터 · LD CLOUD/로그인 · AMP/MAP · MSW/Mem Reduct · 실행기/연결 관리 · 실행기 설정
         self.cmd_grid = BlockGrid([sel_block, pc_block, ld_block, login_block, amp_block, map_block,
-                                   mem_block, launcher, manage_block, set_block], max_cols=2, spacing=px(8))
+                                   msw_block, mem_block, launcher, manage_block, set_block], max_cols=2, spacing=px(8))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
@@ -1656,19 +1667,19 @@ class AgentsTab(QWidget):
         m.addAction("게임 구분 없이 (AMP가 하나뿐일 때)" if kind == "amp_run" else "모든 AMP",
                     lambda: self._send_checked(kind, ""))
 
-    def _fill_slot_menu(self, m: QMenu) -> None:
-        """[다른 자리] 메뉴: 3자리부터 보낼 컴퓨터들 중 가장 많은 자리 수까지."""
+    def _fill_slot_menu(self, m: QMenu, kind: str = "login_slot", first: int = 3) -> None:
+        """[다른 자리] 메뉴: first자리부터 보낼 컴퓨터들 중 가장 많은 자리 수까지 (MSW 로그인은 1자리부터)."""
         m.clear()
         targets = [p for p in self.pcs if p.id in self.checked]
         if not targets and self.current_pc:
             targets = [p for p in self.pcs if p.id == self.current_pc]
         most = max((p.slot_count for p in (targets or self.pcs)), default=2)
-        if most < 3:
-            a = m.addAction("3자리 이상인 컴퓨터가 없어요")
+        if most < first:
+            a = m.addAction(f"{first}자리 이상인 컴퓨터가 없어요")
             a.setEnabled(False)
             return
-        for n in range(3, most + 1):
-            m.addAction(f"{n}자리 로그인", lambda n=n: self._send_checked("login_slot", str(n)))
+        for n in range(first, most + 1):
+            m.addAction(f"{n}자리 로그인", lambda n=n: self._send_checked(kind, str(n)))
 
     def _send_checked(self, kind: str, arg: str = "") -> None:
         targets = [p for p in self.pcs if p.id in self.checked]

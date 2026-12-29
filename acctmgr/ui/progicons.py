@@ -14,7 +14,7 @@ from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtWidgets import QApplication
 
 # 묶음 테두리·제목에 살짝 쓰는 색 (아이콘의 대표색)
-TONES = {"ld": "#FF9A1F", "amp": "#F0325A", "map": "#2F80ED", "mem": "#22A447", "agent": "#2EC4C4"}
+TONES = {"ld": "#FF9A1F", "amp": "#F0325A", "map": "#2F80ED", "mem": "#22A447", "agent": "#2EC4C4", "msw": "#8B5CF6"}
 
 _GRAY = "#8C96A8"
 
@@ -33,6 +33,8 @@ SVG = {
            '<rect x="13" y="7.5" width="6" height="6.5" rx="0.8" fill="#E4ECE6" stroke="#1E6B35" stroke-width="0.8"/>'
            '<path d="M3.5 16.5v2.2M6 16.5v2.2M8.5 16.5v2.2M11 16.5v2.2M13.5 16.5v2.2M16 16.5v2.2M18.5 16.5v2.2M21 16.5v2.2" '
            'stroke="#F2C230" stroke-width="1.3"/>',
+    "msw": '<rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="#8B5CF6"/>'
+           '<path d="M9 7.6l7.4 4.4L9 16.4z" fill="#FFFFFF"/>',
     "agent": '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
              '<stop offset="0" stop-color="#3646A8"/><stop offset="1" stop-color="#1E2A72"/></linearGradient></defs>'
              '<rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="url(#g)"/>'

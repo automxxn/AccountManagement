@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QAbstractItemDelegate, QAbstractItemView, QApplication, QLineEdit, QMenu, QTableWidget, QTableWidgetItem,
 )
 
-from ..models import GAMES, Account, Character, Location
+from ..models import GAMES, Account, Character, Location, format_phone
 from .common import BAN_USES_ROLE, NO_USE, T, USES_ROLE, WARN, game_icon, px, status_color
 from .connect import settings
 
@@ -80,7 +80,7 @@ def status_text(a: Account) -> str:
 
 
 def account_values(a: Account, show_pw: bool, worker_names: dict, uses: list[str]) -> list[str]:
-    vals = ["● " + status_text(a), " · ".join(u or NO_USE for u in uses), a.owner, a.contact, a.provider, a.login_id,
+    vals = ["● " + status_text(a), " · ".join(u or NO_USE for u in uses), a.owner, format_phone(a.contact), a.provider, a.login_id,
             a.password if show_pw else ("●" * 6 if a.password else ""),
             FLAG_MARK if a.has_otp else "", FLAG_MARK if a.fixed_pc else "", a.tag]
     for g in GAMES:
@@ -281,7 +281,7 @@ def inline_target(col: int):
 def inline_value(a: Account, target) -> str:
     kind, key = target
     if kind == "field":
-        return getattr(a, key) or ""
+        return format_phone(a.contact) if key == "contact" else getattr(a, key) or ""
     cs = a.chars(key)
     if not cs:
         return ""
@@ -292,6 +292,8 @@ def inline_apply(a: Account, target, text: str) -> Account | None:
     """고친 값을 넣은 새 계정 (바뀐 게 없으면 None). 캐릭터 칸은 대표 캐릭터를 고친다 (없으면 새로)."""
     kind, key = target
     text = text if (kind == "field" and key in ("password", "note")) else text.strip()
+    if kind == "field" and key == "contact":
+        text = format_phone(text)
     if inline_value(a, target) == text:
         return None
     q = copy.deepcopy(a)
