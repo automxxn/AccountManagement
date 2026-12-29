@@ -681,9 +681,9 @@ class BoardView(QWidget):
         wheel_only_when_focused(self.grp)
         stat_bar, self.status_group = chip_bar(["전체", "접속할 시간", "접속할 시간 아님", "처리 지연"], self.refresh)
         self.cols = QComboBox()
-        self.cols.addItem("자동", 0)
+        self.cols.addItem("창에 맞춤", 0)
         for n in range(2, 11):
-            self.cols.addItem(str(n), n)
+            self.cols.addItem(f"최대 {n}개", n)
         try:
             want = int(_sheet.settings().value("sched_board_cols", 0) or 0)
         except (TypeError, ValueError):
@@ -691,8 +691,8 @@ class BoardView(QWidget):
         self.cols.setCurrentIndex(max(0, self.cols.findData(want)))
         self.cols.currentIndexChanged.connect(self._set_cols)
         wheel_only_when_focused(self.cols)
-        self.cols.setToolTip("현황판 한 줄에 카드를 몇 개씩 놓을지 (자동 = 창 폭에 맞춰). 이 PC에 기억해요")
-        row.addWidget(group("한 줄에", self.cols, "개씩"))
+        self.cols.setToolTip("현황판 한 줄에 카드를 몇 개씩 놓을지 (개수를 골라도 창이 좁으면 알아서 줄여요). 이 PC에 기억해요")
+        row.addWidget(group("한 줄에", self.cols))
         row.addWidget(group("군", self.grp))
         row.addWidget(stat_bar)
         lay.addWidget(top)

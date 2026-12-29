@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QMenu, QApplication, QButtonGroup, QFrame,
+    QMenu, QApplication, QBoxLayout, QButtonGroup, QFrame,
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLineEdit,
     QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
@@ -23,7 +23,7 @@ from .. import logsetup
 from ..db import RepoError
 from ..models import AGENT_KINDS, COMMAND_STATUS, GAMES, Agent
 from .common import (
-    T, BlockGrid, FlowLayout, Fold, ToggleSwitch, block, button, refresh_block_icons, fit_columns, fit_rows, group, muted, page_header, px, run_safely, style_table,
+    T, BlockRows, FlowLayout, Fold, ToggleSwitch, block, button, refresh_block_icons, fit_columns, fit_rows, group, muted, page_header, px, run_safely, style_table,
     wheel_only_when_focused, zoom_rows,
 )
 from . import sheet as _sheet
@@ -932,12 +932,10 @@ class AgentsTab(QWidget):
         if self.board_mode not in BOARD_MODES:
             self.board_mode = "both"
 
-        hint = QLabel("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
+        hint = ("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
                       "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [다른 자리] = 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
-        hint.setWordWrap(True)
-        hint.setObjectName("hintBox")
 
-        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 묶음은 모두 같은 폭으로 한 줄에 3개씩 (오와 열을 맞춤)
+        # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 창 폭에 들어가는 만큼 한 줄에 채워서 현황판 자리를 넓게
         def send(kind: str, text: str = "", kind_style: str = "", tip: str = ""):
             return button(text or AGENT_KINDS[kind], kind_style, lambda _=False, k=kind: self._send_checked(k), tip)
 
@@ -1013,9 +1011,8 @@ class AgentsTab(QWidget):
             manage.append(button("실행기 초기화", "danger", self._reset_checked,
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
         manage_block = block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결") if manage else None
-        # 두 칸씩 짝: 보낼 컴퓨터/컴퓨터 · LD CLOUD/로그인 · AMP/MAP · MSW/Mem Reduct · 실행기/연결 관리 · 실행기 설정
-        self.cmd_grid = BlockGrid([sel_block, pc_block, ld_block, login_block, amp_block, map_block,
-                                   msw_block, mem_block, launcher, manage_block, set_block], max_cols=2, spacing=px(8))
+        self.cmd_grid = BlockRows([sel_block, ld_block, login_block, msw_block, amp_block, map_block, mem_block,
+                                   launcher, pc_block, manage_block, set_block], spacing=px(6))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
@@ -1052,7 +1049,7 @@ class AgentsTab(QWidget):
                               head_widgets=[self.hist_title], on_toggle=self._hist_toggled,
                               tip="고른 컴퓨터의 명령 기록과 진행 로그를 접거나 펴요. 접으면 위 현황판이 넓어져요")
         bottom = QWidget()
-        bl = QVBoxLayout(bottom)
+        bl = QBoxLayout(QBoxLayout.TopToBottom, bottom)   # 넓은 창에서는 옆으로 나란히 (_fit_bottom)
         bl.setContentsMargins(0, 6, 0, 0)
         # 고른 컴퓨터의 자리별 계정 정보 (최근 명령 위)
         self.acc_title = muted("컴퓨터를 고르면 그 컴퓨터의 계정 정보가 보여요.")
@@ -1132,7 +1129,8 @@ class AgentsTab(QWidget):
             self.mode_group.addButton(b, i)
             mode_row.addWidget(b)
         self.mode_group.idClicked.connect(self._mode_clicked)
-        mode_row.addStretch(1)
+        mode_row.addSpacing(px(8))
+        mode_row.addWidget(self.legend, 1)      # 켜짐·꺼짐 개수는 같은 줄에 (설명은 마우스를 올리면)
         self.task_btn = button("처리할 일", "chip")
         self.task_btn.setCheckable(True)
         self.task_btn.setChecked(_sheet.settings().value("pc_task_open", "1") != "0")
@@ -1150,7 +1148,6 @@ class AgentsTab(QWidget):
         board_body.setSpacing(px(14))
         board_left = QVBoxLayout()
         board_left.setSpacing(px(8))
-        board_left.addWidget(self.legend)
         board_left.addWidget(self.board, 1)
         board_body.addLayout(board_left, 1)
         board_body.addWidget(self.tasks)
@@ -1165,7 +1162,7 @@ class AgentsTab(QWidget):
         split.setChildrenCollapsible(False)
         self.split = split
         self.table.setMinimumHeight(px(260))
-        self._hist_h = px(240)
+        self._hist_h = px(170)
         # 화면 전체가 스크롤되므로, 위 표·현황판 + 명령 기록은 늘 창 높이만큼 (연결 대기 목록은 그 아래)
         split.setMinimumHeight(px(640))
         split.setSizes([600, self._hist_h])
@@ -1197,18 +1194,21 @@ class AgentsTab(QWidget):
         self.view_labels = (lt, lb)
         self.view_switch.toggled.connect(self._set_view)
         self.cols_box = QComboBox()
-        self.cols_box.addItem("자동", 0)
+        self.cols_box.setToolTip("창에 맞춤 = 창 크기를 바꾸면 한 줄에 들어가는 만큼 저절로 맞춰요\n"
+                                 "최대 N개 = 그 개수까지만 놓고, 창이 좁으면 알아서 줄여요")
+        for text, v in (("창에 맞춤", 0), ("창에 맞춤 · 작은 카드", -1), ("창에 맞춤 · 큰 카드", -2)):
+            self.cols_box.addItem(text, v)
         for n in range(2, 11):
-            self.cols_box.addItem(str(n), n)
+            self.cols_box.addItem(f"최대 {n}개", n)
         try:
             want = int(st.value("pc_board_cols", 0) or 0)
         except (TypeError, ValueError):
             want = 0
         self.cols_box.setCurrentIndex(max(0, self.cols_box.findData(want)))
-        self.board.fixed_cols = want if self.cols_box.findData(want) > 0 else 0
+        self.board.fixed_cols = self.cols_box.currentData() or 0
         self.cols_box.currentIndexChanged.connect(self._set_cols)
         wheel_only_when_focused(self.cols_box)
-        self.cols_group = group("한 줄에", self.cols_box, "개씩")
+        self.cols_group = group("한 줄에", self.cols_box)
         lay.addWidget(page_header("PC 조종", "LD CLOUD 실행기에 명령을 보내고 상태를 봐요",
                                   [group(lt, self.view_switch, lb, spacing=px(8)), self.cols_group,
                                    button("새로고침", "", self.refresh)]))
@@ -1216,13 +1216,13 @@ class AgentsTab(QWidget):
         mb = QVBoxLayout(menu_body)
         mb.setContentsMargins(0, 0, 0, 0)
         mb.setSpacing(px(8))
-        mb.addWidget(hint)
-        mb.addWidget(muted("표 위에서 휠 = 그 표 안에서 이동, Ctrl+휠 = 표 크기, 휠 버튼 누른 채 끌기 = 이동 (표마다 따로 기억).  "
-                           "표 밖에서 휠 = 화면 전체를 위아래로"))
         mb.addWidget(self.cmd_grid)
+        help_ = muted("ⓘ 도움말")     # 설명은 마우스를 올렸을 때만 (자리를 차지하지 않게)
+        help_.setToolTip(hint + "\n\n표 위에서 휠 = 그 표 안에서 이동, Ctrl+휠 = 표 크기, 휠 버튼 누른 채 끌기 = 이동 (표마다 따로 기억)\n"
+                         "표 밖에서 휠 = 화면 전체를 위아래로")
         self.fold_sel = muted("")      # 접었을 때도 몇 대 체크했는지 보이게
         self.menu_fold = Fold("실행 메뉴", menu_body, opened=st.value("pc_menu_open", "1") == "1",
-                              head_widgets=[self.fold_sel], on_toggle=self._menu_toggled,
+                              head_widgets=[self.fold_sel, help_], on_toggle=self._menu_toggled,
                               tip="명령 버튼들을 접거나 펴요. 접으면 아래 현황판이 넓어져요")
         self.fold_sel.setVisible(not self.menu_fold.opened)
         lay.addWidget(self.menu_fold)
@@ -1608,39 +1608,54 @@ class AgentsTab(QWidget):
         if save:
             _sheet.settings().setValue("pc_hist_open", "1" if on else "0")
         if not on:
-            self._hist_h = max(px(150), self.split.sizes()[1] - self._acc_height())   # 다시 펼 때 그 높이로
+            self._keep_hist_h()
         self._fit_bottom()
 
     def _split_moved(self, *_) -> None:
         """경계를 끌어 정한 높이를 기억 (다른 컴퓨터를 골라도 그대로)."""
         if self.hist_fold.opened:
-            self._hist_h = max(px(150), self.split.sizes()[1] - self._acc_height())
+            self._keep_hist_h()
+
+    def _keep_hist_h(self) -> None:
+        used = 0 if self._side() else self._acc_height() + self.bottom.layout().spacing()
+        self._hist_h = max(px(150), self.split.sizes()[1] - used)
 
     def _acc_toggled(self, on: bool) -> None:
         _sheet.settings().setValue("pc_acc_open", "1" if on else "0")
         self._fit_bottom()
 
+    def _side(self) -> bool:
+        """계정 정보와 최근 명령을 옆으로 나란히 놓았는지."""
+        return self.bottom.layout().direction() == QBoxLayout.LeftToRight
+
     def _acc_height(self) -> int:
-        """아래 칸에서 계정 정보가 차지하는 높이."""
         f = self.acc_fold
-        lay = self.bottom.layout()
-        return (f.head.sizeHint().height() + lay.contentsMargins().top() + lay.spacing()
-                + (f.layout().spacing() + self.acc_table.height() if f.opened else 0))
+        return f.head.sizeHint().height() + (f.layout().spacing() + self.acc_table.height() if f.opened else 0)
 
     def _fit_bottom(self) -> None:
-        """아래 칸(계정 정보 + 최근 명령) 높이: 접은 것은 머리줄만, 나머지는 위 표·현황판에."""
+        """아래 칸(계정 정보 + 최근 명령): 창이 넓으면 나란히, 좁으면 위아래로. 접은 것은 머리줄만, 나머지 높이는 위 표·현황판에."""
         split = getattr(self, "split", None)
         if split is None:
             return
-        acc, b = self._acc_height(), self.bottom
-        if self.hist_fold.opened:
-            b.setMinimumHeight(acc + px(150))
+        b, lay = self.bottom, self.bottom.layout()
+        side = self.page_scroll.viewport().width() >= px(1300)
+        lay.setDirection(QBoxLayout.LeftToRight if side else QBoxLayout.TopToBottom)
+        lay.setSpacing(px(16) if side else px(6))
+        acc_on, hist_on = self.acc_fold.opened, self.hist_fold.opened
+        lay.setStretch(0, (3 if acc_on or not hist_on else 0) if side else 0)
+        lay.setStretch(1, (2 if hist_on or not acc_on else 0) if side else 1)
+        lay.setAlignment(self.acc_fold, Qt.AlignTop)
+        lay.setAlignment(self.hist_fold, Qt.Alignment() if hist_on else Qt.AlignTop)
+        acc, top = self._acc_height(), lay.contentsMargins().top()
+        head = self.hist_fold.head.sizeHint().height()
+        if hist_on:
+            low = top + (max(acc, px(150)) if side else acc + lay.spacing() + px(150))
+            want = top + (max(acc, self._hist_h) if side else acc + lay.spacing() + self._hist_h)
+            b.setMinimumHeight(low)
             b.setMaximumHeight(16777215)
-            total = sum(split.sizes())
-            want = acc + self._hist_h
-            split.setSizes([max(px(200), total - want), want])
+            split.setSizes([max(px(200), sum(split.sizes()) - want), want])
         else:
-            h = acc + self.hist_fold.head.sizeHint().height()
+            h = top + (max(acc, head) if side else acc + lay.spacing() + head)
             b.setMinimumHeight(h)
             b.setMaximumHeight(h)
         QTimer.singleShot(0, self._fit_split)
@@ -1658,6 +1673,8 @@ class AgentsTab(QWidget):
 
     def eventFilter(self, obj, ev) -> bool:
         if ev.type() == QEvent.Resize and obj is self.page_scroll.viewport():
+            if self._side() != (obj.width() >= px(1300)):
+                QTimer.singleShot(0, self._fit_bottom)
             QTimer.singleShot(0, self._fit_split)
         return False
 
@@ -1717,8 +1734,8 @@ class AgentsTab(QWidget):
         else:
             parts = pc_dots + ["<span style='color:" + T("faint") + "'>|</span> 시간표"] + sch_dots
             tip = "초록 테두리 = 접속할 시간 · 주황 테두리 = 처리 지연 · 카드 누르기 = 체크 + 아래에 명령 기록"
-        self.legend.setText("&nbsp;&nbsp;&nbsp;".join(parts)
-                            + f"&nbsp;&nbsp;&nbsp;<span style='color:{T('muted')}'>· {tip}</span>")
+        self.legend.setText("&nbsp;&nbsp;&nbsp;".join(parts))
+        self.legend.setToolTip(tip)
 
     def _check_all(self, on: bool) -> None:
         self.checked = {p.id for p in self.pcs} if on else set()
@@ -1736,6 +1753,7 @@ class AgentsTab(QWidget):
         self.sel_label.setText(self._sel_text())
         if getattr(self, "fold_sel", None) is not None:
             self.fold_sel.setText(self._sel_text())
+            self.cmd_grid.relayout()   # 글자가 길어지면 줄을 다시 맞춤
 
     def _sel_text(self) -> str:
         n = len(getattr(self, "checked", ()))

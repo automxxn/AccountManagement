@@ -16,9 +16,10 @@ from .charimg import image_menu, images
 from .common import T, button, game_colors, px
 from .schedlines import COLOR, card_key
 
-CARD_W = 200   # 가로 '자동'일 때 카드 하나의 대략 폭 (화면 배율 반영 전)
+CARD_MIN = 170   # 카드 하나의 가장 좁은 폭 (화면 배율 반영 전)
+CARD_SIZES = {0: 200, -1: CARD_MIN, -2: 260}   # 창에 맞춤: 보통 / 작은 카드 / 큰 카드
 SLOT_IMG = 44  # 자리 이미지 한 변 (화면 배율 반영 전)
-SLOT_ROWS = 4  # 카드마다 자리 칸을 이만큼은 미리 잡아 둠 (계정 수가 달라도 카드 크기·위치가 같게, 더 많으면 늘어남)
+SLOT_ROWS = 2  # 카드마다 자리 칸을 적어도 이만큼 (보이는 컴퓨터 중 가장 많은 자리 수에 맞춰 모든 카드가 같은 높이)
 
 
 def pc_tab_allowed(repo) -> bool:
@@ -272,7 +273,7 @@ class PcCard(QFrame):
         self.setObjectName("pcCard")
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setMinimumWidth(px(170))
+        self.setMinimumWidth(px(CARD_MIN))
         v = QVBoxLayout(self)
         v.setContentsMargins(px(10), px(8), px(10), px(8))
         v.setSpacing(px(4))
@@ -296,12 +297,13 @@ class PcCard(QFrame):
         self.state = ElidedLabel()
         v.addWidget(self.state)
 
-        slot_area = QWidget()               # 자리 수만큼 한 줄씩 (작은 이미지 + 글). 4줄은 늘 잡아 둠
+        slot_area = QWidget()               # 자리 수만큼 한 줄씩 (작은 이미지 + 글)
         self.slot_box = QVBoxLayout(slot_area)
         self.slot_box.setContentsMargins(0, 0, 0, 0)
         self.slot_box.setSpacing(px(4))
         self.slot_box.setAlignment(Qt.AlignTop)
-        slot_area.setMinimumHeight(SLOT_ROWS * slot_h() + (SLOT_ROWS - 1) * px(4))
+        self.slot_area = slot_area
+        self.reserve(SLOT_ROWS)
         self.tiles: list[SlotTile] = []
         v.addWidget(slot_area)
 
@@ -381,6 +383,12 @@ class PcCard(QFrame):
     def set_current(self, on: bool) -> None:
         _repolish(self, current=on)
 
+    def reserve(self, rows: int) -> None:
+        """자리 수가 달라도 카드 높이가 같게 rows줄 높이를 잡아 둔다."""
+        h = rows * slot_h() + (rows - 1) * px(4)
+        if self.slot_area.minimumHeight() != h:
+            self.slot_area.setMinimumHeight(h)
+
     def set_slot_count(self, n: int) -> None:
         if n == len(self.tiles):
             return
@@ -458,7 +466,7 @@ class _BoardNav(QObject):
 
 
 class PcBoard(QScrollArea):
-    """카드들을 가로 N칸으로 깔아 둔다 (N = '자동'이면 창 폭에 맞춰)."""
+    """카드들을 가로 N칸으로 깔아 둔다 (N은 창 폭에 맞춰. 개수를 정해 두면 그 개수까지만)."""
 
     def __init__(self, tab, mode: str = "control"):
         super().__init__()
@@ -476,7 +484,7 @@ class PcBoard(QScrollArea):
         self.setWidget(host)
         self.cards: dict[int, PcCard] = {}
         self.order: list[int] = []
-        self.fixed_cols = 0      # 0 = 자동
+        self.fixed_cols = 0      # 0 이하 = 창에 맞춤 (CARD_SIZES), 1 이상 = 한 줄에 최대 그 개수
         self._cols = 0
         self.current: int | None = None
         self.nav = _BoardNav(self)
@@ -490,11 +498,10 @@ class PcBoard(QScrollArea):
 
     # ------------------------------------------------------------ 배치
     def cols(self) -> int:
-        if self.fixed_cols:
-            return self.fixed_cols
         sp = self.grid.spacing()
         w = self.viewport().width() - px(4)
-        return max(1, (w + sp) // (px(CARD_W) + sp))
+        fit = max(1, (w + sp) // (px(CARD_SIZES.get(self.fixed_cols, CARD_MIN)) + sp))
+        return min(self.fixed_cols, fit) if self.fixed_cols > 0 else fit   # 개수를 정해도 창 밖으로 넘치지는 않게
 
     def set_fixed_cols(self, n: int) -> None:
         self.fixed_cols = n
@@ -577,8 +584,10 @@ class PcBoard(QScrollArea):
         lines_of = getattr(tab, "sched_lines", None) if self.mode != "control" else None   # PC 조종만 = 시간표 줄 없음
         all_lines = {pc.id: lines_of(pc) for pc in pcs} if lines_of else {}
         sched_rows = max((len(x) for x in all_lines.values()), default=0)
+        slot_rows = max([SLOT_ROWS] + [len(pc.slots) for pc in pcs])
         for pc in pcs:
             card = self.cards[pc.id]
+            card.reserve(slot_rows)
             card.no.setText(f"{pc.no:02d}" if isinstance(pc.no, int) else str(pc.no))
             card.name.setText(pc.name)
             card.name.setToolTip(pc.name)
