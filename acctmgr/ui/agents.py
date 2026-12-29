@@ -29,6 +29,7 @@ from .common import (
 from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
+from .pcaccounts import PcAccounts
 from .pcboard import PcBoard
 from .schedlines import best_sessions, card_key, late_counts, pc_lines
 from .tasks import TaskPanel
@@ -1053,6 +1054,18 @@ class AgentsTab(QWidget):
         bottom = QWidget()
         bl = QVBoxLayout(bottom)
         bl.setContentsMargins(0, 6, 0, 0)
+        # 고른 컴퓨터의 자리별 계정 정보 (최근 명령 위)
+        self.acc_title = muted("컴퓨터를 고르면 그 컴퓨터의 계정 정보가 보여요.")
+        self.acc_pw = button("비번 보기")
+        self.acc_pw.setCheckable(True)
+        self.acc_table = PcAccounts(repo, lambda: reload_async(self), lambda: self._fit_bottom())
+        self.acc_pw.toggled.connect(lambda on: (self.acc_pw.setText("비번 가리기" if on else "비번 보기"),
+                                                self.acc_table.set_show_pw(on)))
+        self.acc_fold = Fold("계정 정보", self.acc_table, opened=st0.value("pc_acc_open", "1") == "1",
+                             head_widgets=[self.acc_title, self.acc_pw], on_toggle=self._acc_toggled,
+                             tip="고른 컴퓨터의 자리별 계정 정보를 접거나 펴요")
+        self.acc_table.redraw()   # 빈 표 높이부터 맞춤
+        bl.addWidget(self.acc_fold)
         bl.addWidget(self.hist_fold, 1)
         self.bottom = bottom
 
@@ -1156,6 +1169,7 @@ class AgentsTab(QWidget):
         # 화면 전체가 스크롤되므로, 위 표·현황판 + 명령 기록은 늘 창 높이만큼 (연결 대기 목록은 그 아래)
         split.setMinimumHeight(px(640))
         split.setSizes([600, self._hist_h])
+        split.splitterMoved.connect(self._split_moved)
 
         # 화면 전체를 아래로 스크롤 (표 위에서 휠 = 그 표 안에서만, 표 밖에서 휠 = 화면 전체)
         content = QWidget()
@@ -1215,8 +1229,7 @@ class AgentsTab(QWidget):
         lay.addWidget(split, 1)
         lay.addWidget(self.pending_box)
         self._set_view(board_on, save=False)
-        if not self.hist_fold.opened:
-            self._hist_toggled(False, save=False)
+        self._fit_bottom()
         page.viewport().installEventFilter(self)   # 창 높이가 바뀌면 현황판 높이도 맞춤
 
 
@@ -1547,6 +1560,7 @@ class AgentsTab(QWidget):
         caps.update({SLOT_COL + i: 260 for i in range(n)})
         fit_columns(self.table, mins={0: 36, 3: 150}, caps=caps)
         fit_rows(self.table, zoom_rows(getattr(self, "nav", None), 40))   # 두 줄 칸(실행기 상태)도 위아래가 안 잘리게
+        self.acc_table.redraw()
         self.hist.verticalHeader().setDefaultSectionSize(zoom_rows(getattr(self, "hist_nav", None), 32))
         fit_columns(self.hist, mins={0: 120}, caps={5: 420})
         fit_rows(self.hist, zoom_rows(getattr(self, "hist_nav", None), 32))
@@ -1593,18 +1607,42 @@ class AgentsTab(QWidget):
         """최근 명령을 접으면 머리줄만 남기고, 나머지 높이는 모두 위 표·현황판에."""
         if save:
             _sheet.settings().setValue("pc_hist_open", "1" if on else "0")
-        b = self.bottom
-        head = self.hist_fold.head.sizeHint().height() + b.layout().contentsMargins().top()
-        if on:
-            b.setMinimumHeight(px(180))
+        if not on:
+            self._hist_h = max(px(150), self.split.sizes()[1] - self._acc_height())   # 다시 펼 때 그 높이로
+        self._fit_bottom()
+
+    def _split_moved(self, *_) -> None:
+        """경계를 끌어 정한 높이를 기억 (다른 컴퓨터를 골라도 그대로)."""
+        if self.hist_fold.opened:
+            self._hist_h = max(px(150), self.split.sizes()[1] - self._acc_height())
+
+    def _acc_toggled(self, on: bool) -> None:
+        _sheet.settings().setValue("pc_acc_open", "1" if on else "0")
+        self._fit_bottom()
+
+    def _acc_height(self) -> int:
+        """아래 칸에서 계정 정보가 차지하는 높이."""
+        f = self.acc_fold
+        lay = self.bottom.layout()
+        return (f.head.sizeHint().height() + lay.contentsMargins().top() + lay.spacing()
+                + (f.layout().spacing() + self.acc_table.height() if f.opened else 0))
+
+    def _fit_bottom(self) -> None:
+        """아래 칸(계정 정보 + 최근 명령) 높이: 접은 것은 머리줄만, 나머지는 위 표·현황판에."""
+        split = getattr(self, "split", None)
+        if split is None:
+            return
+        acc, b = self._acc_height(), self.bottom
+        if self.hist_fold.opened:
+            b.setMinimumHeight(acc + px(150))
             b.setMaximumHeight(16777215)
-            total = sum(self.split.sizes())
-            self.split.setSizes([max(px(200), total - self._hist_h), self._hist_h])
+            total = sum(split.sizes())
+            want = acc + self._hist_h
+            split.setSizes([max(px(200), total - want), want])
         else:
-            if self.split.sizes()[1] > head:
-                self._hist_h = self.split.sizes()[1]   # 다시 펼 때 그 높이로
-            b.setMinimumHeight(head)
-            b.setMaximumHeight(head)
+            h = acc + self.hist_fold.head.sizeHint().height()
+            b.setMinimumHeight(h)
+            b.setMaximumHeight(h)
         QTimer.singleShot(0, self._fit_split)
 
     def _fit_split(self) -> None:
@@ -1920,6 +1958,9 @@ class AgentsTab(QWidget):
         rows = self.commands.get(self.current_pc, []) if pc else []
         if pc:
             self.hist_title.setText(f"{pc.no}. {pc.name} — 최근 명령")
+            n = sum(1 for x in pc.slots if x)
+            self.acc_title.setText(f"{pc.no}. {pc.name} — 계정 {n}개 / {len(pc.slots)}자리")
+        self.acc_table.show_pc(pc, self.accs)
         keep = self.hist.currentRow()
         self.hist.blockSignals(True)
         self.hist.setRowCount(len(rows))
