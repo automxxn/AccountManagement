@@ -71,12 +71,15 @@ def px(n: float) -> int:
     return max(1, round(n * _state["scale"]))
 
 
-# 용도(게임) 표시 색 (바탕, 글자). 메랜·플래닛·어스·바람·아르테일은 고정, 나중에 추가한 게임은 남은 색을 차례로 쓴다.
+# 용도(게임) 표시 색 (바탕, 글자). 아래 게임들은 고정, 나머지 게임은 이름으로 남은 색 중 하나를 고른다
+# (순서를 바꿔도 색이 안 바뀌게).
 GAME_COLORS = {
     "light": {"메랜": ("#C2410C", "#FFFFFF"), "플래닛": ("#6D28D9", "#FFFFFF"), "어스": ("#0F766E", "#FFFFFF"),
-              "바람": ("#BE185D", "#FFFFFF"), "아르테일": ("#0369A1", "#FFFFFF")},
+              "바람": ("#BE185D", "#FFFFFF"), "아르테일": ("#0369A1", "#FFFFFF"),
+              "메이플시티": ("#15803D", "#FFFFFF"), "메이플리메이크": ("#B91C1C", "#FFFFFF")},
     "dark": {"메랜": ("#FF9F43", "#1B1206"), "플래닛": ("#B794FF", "#160B2E"), "어스": ("#2DD4BF", "#04211E"),
-             "바람": ("#FF7EB6", "#2B0717"), "아르테일": ("#7DD3FC", "#062033")},
+             "바람": ("#FF7EB6", "#2B0717"), "아르테일": ("#7DD3FC", "#062033"),
+             "메이플시티": ("#4ADE80", "#052E13"), "메이플리메이크": ("#F87171", "#2A0606")},
 }
 MORE_COLORS = {
     "light": [("#854D0E", "#FFFFFF"), ("#4D7C0F", "#FFFFFF"), ("#475569", "#FFFFFF")],
@@ -86,13 +89,11 @@ MORE_COLORS = {
 
 def game_colors(game: str) -> tuple[str, str]:
     """그 게임의 (바탕색, 글자색)."""
-    from ..models import GAMES
     fixed = GAME_COLORS[_state["theme"]]
     if game in fixed:
         return fixed[game]
     more = MORE_COLORS[_state["theme"]]
-    extra = [g for g in GAMES if g not in fixed]
-    return more[extra.index(game) % len(more)] if game in extra else more[-1]
+    return more[sum(game.encode("utf-8")) % len(more)]
 
 
 def status_color(status: str) -> str:

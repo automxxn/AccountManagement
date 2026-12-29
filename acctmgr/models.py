@@ -19,9 +19,9 @@ STATUS_WITHDRAWN = "탈퇴"
 
 
 def set_games(games: list[str]) -> None:
-    """게임 목록을 바꾼다 (메랜/플래닛은 항상 맨 앞에 남김)."""
+    """게임 목록을 바꾼다. 순서는 관리자가 정한 그대로 (메랜/플래닛이 빠져 있으면 뒤에 다시 넣음)."""
     clean = []
-    for g in list(DEFAULT_GAMES) + [x.strip() for x in games]:
+    for g in [x.strip() for x in games] + list(DEFAULT_GAMES):
         if g and g not in clean:
             clean.append(g)
     GAMES[:] = clean

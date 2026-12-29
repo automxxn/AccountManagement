@@ -6,8 +6,9 @@ import time
 from collections import Counter
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemDelegate, QAbstractItemView, QApplication, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QAbstractItemDelegate, QAbstractItemView, QApplication, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QFrame, QMessageBox, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -89,18 +90,31 @@ class GamesDialog(QDialog):
     def __init__(self, games: list[str], parent=None):
         super().__init__(parent)
         self.setWindowTitle("게임 종류 관리")
-        self.resize(px(420), px(380))
+        self.resize(px(500), px(600))
         self.games = list(games)
         self.list = QListWidget()
         self.list.setObjectName("pickList")
+        # 끌어서 순서 바꾸기 (▲▼ 버튼으로도)
+        self.list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.list.setDefaultDropAction(Qt.MoveAction)
+        self.list.model().rowsMoved.connect(self._read_order)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(px(20), px(16), px(20), px(16))
         hint = QLabel("게임을 추가하면 계정 표에 닉, 레벨/직업, 정지 열이 생기고, 작업장의 초록불/빨간불도 늘어나요.\n"
-                      "메랜과 플래닛은 지울 수 없어요. 지운 게임의 캐릭터와 정지 정보는 지워지지 않고 숨겨지기만 해요.")
+                      "위에서부터의 순서가 계정 표 열, 필터, 작업장, PC 조종 메뉴 등 모든 화면의 순서가 돼요 "
+                      "(팀 전체에 같이 적용). 줄을 끌거나 ▲▼로 옮기세요.\n"
+                      "메랜과 플래닛은 지울 수 없어요(순서는 바꿀 수 있음). 지운 게임의 캐릭터와 정지 정보는 지워지지 않고 숨겨지기만 해요.")
         hint.setWordWrap(True)
         hint.setObjectName("help")
         lay.addWidget(hint)
-        lay.addWidget(self.list, 1)
+        mid = QHBoxLayout()
+        mid.addWidget(self.list, 1)
+        side = QVBoxLayout()
+        side.addWidget(button("▲ 위로", "", lambda: self._move(-1)))
+        side.addWidget(button("▼ 아래로", "", lambda: self._move(1)))
+        side.addStretch(1)
+        mid.addLayout(side)
+        lay.addLayout(mid, 1)
         row = QHBoxLayout()
         row.addWidget(button("+ 게임 추가", "", self._add))
         row.addWidget(button("선택한 게임 빼기", "danger", self._remove))
@@ -110,10 +124,33 @@ class GamesDialog(QDialog):
         lay.addLayout(row)
         self._fill()
 
-    def _fill(self) -> None:
+    def _fill(self, select: int = -1) -> None:
         self.list.clear()
-        for g in self.games:
-            self.list.addItem(g + ("  (기본)" if g in DEFAULT_GAMES else ""))
+        for i, g in enumerate(self.games):
+            it = QListWidgetItem(f"{i + 1}.  {g}" + ("  (기본)" if g in DEFAULT_GAMES else ""))
+            it.setData(Qt.UserRole, g)
+            it.setForeground(QColor(game_colors(g)[0]))   # 글씨를 그 게임 색으로
+            self.list.addItem(it)
+        if 0 <= select < self.list.count():
+            self.list.setCurrentRow(select)
+
+    def _read_order(self, *_):
+        """끌어서 옮긴 뒤: 목록의 순서를 읽어 번호를 다시 매김."""
+        self.games = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+        cur = self.list.currentRow()
+        QTimer.singleShot(0, lambda: self._fill(cur))
+
+    def accept(self) -> None:
+        # 저장할 때는 지금 화면에 보이는 순서를 그대로 쓴다 (끌어 옮긴 직후라도)
+        self.games = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+        super().accept()
+
+    def _move(self, d: int) -> None:
+        r = self.list.currentRow()
+        if r < 0 or not 0 <= r + d < len(self.games):
+            return
+        self.games[r], self.games[r + d] = self.games[r + d], self.games[r]
+        self._fill(r + d)
 
     def _add(self) -> None:
         name, ok = QInputDialog.getText(self, "게임 추가", "게임 이름 (예: 아르테일)")
