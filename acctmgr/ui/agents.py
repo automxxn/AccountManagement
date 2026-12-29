@@ -29,6 +29,7 @@ from .common import (
 from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
+from .gamelogin import GameLoginDialog, game_slots
 from .pcaccounts import PcAccounts
 from .pcboard import PcBoard, fit_box
 from .schedlines import best_sessions, card_key, late_counts, pc_lines
@@ -933,7 +934,7 @@ class AgentsTab(QWidget):
             self.board_mode = "both"
 
         hint = ("각 컴퓨터의 LD CLOUD 실행기에 명령을 보내요. 체크한 컴퓨터에 한 번에 보낼 수 있어요.\n"
-                      "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [다른 자리] = 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
+                      "A 로그인 = 그 컴퓨터 1자리 계정, B 로그인 = 2자리 계정, [게임·자리] = 게임으로 고르거나 3자리부터. 실행기 설정은 오른쪽 [설정]에서만 바꿔요.")
 
         # 버튼 묶음: 무엇을 조종하는지 묶음마다 이름표. 창 폭에 맞춰 한 줄에 4·3·2칸, 모든 칸은 같은 크기
         def send(kind: str, text: str = "", kind_style: str = "", tip: str = ""):
@@ -944,8 +945,9 @@ class AgentsTab(QWidget):
         self.sel_label = muted(self._sel_text())
         sel_block = block("보낼 컴퓨터", self.all_box, self.sel_label, icon="pc",
                           tip="아래 버튼은 체크한 컴퓨터들에 한 번에 보내요. 체크한 게 없으면 표에서 고른 컴퓨터 1대에 보내요")
-        more = button("다른 자리", "primary", None,
-                      "그 컴퓨터 3자리부터의 계정으로 로그인 (실행기 26.12.7.1부터 돼요)")
+        more = button("게임·자리", "primary", None,
+                      "게임 = 컴퓨터마다 자리 용도가 그 게임인 계정으로 로그인 (컴퓨터마다 자리 번호가 달라도 돼요)\n"
+                      "자리 = 3자리부터의 계정으로 로그인 · 실행기 26.12.7.1부터 돼요")
         more_menu = QMenu(more)
         more_menu.aboutToShow.connect(lambda menu=more_menu: self._fill_slot_menu(menu))   # 자리 수가 바뀔 수 있어서 열 때마다 채움
         more.setMenu(more_menu)
@@ -972,7 +974,7 @@ class AgentsTab(QWidget):
                           send("memreduct_clean", "정리", tip=mem_tip),
                           send("memreduct_stop", "종료", tip=mem_tip), icon="mem", tone="mem", tip=mem_tip)
         msw_tip = (f"그 컴퓨터에 깔린 메이플스토리 월드 PC 버전 (LD CLOUD와 따로)\n실행기 {MSW_VERSION}부터 돼요")
-        msw_login = button("로그인", "primary", None, "MSW를 켜고, 브라우저에 뜬 로그인 페이지에 그 자리 계정을 넣어 로그인해요\n"
+        msw_login = button("로그인", "primary", None, "MSW를 켜고, 브라우저에 뜬 로그인 페이지에 고른 게임이나 자리의 계정을 넣어 로그인해요\n"
                            f"봇 확인이나 추가 인증이 나오면 멈춰요 · 실행기 {MSW_VERSION}부터 돼요")
         msw_menu = QMenu(msw_login)
         msw_menu.aboutToShow.connect(lambda menu=msw_menu: self._fill_slot_menu(menu, "msw_login", 1))
@@ -1770,11 +1772,17 @@ class AgentsTab(QWidget):
                     lambda: self._send_checked(kind, ""))
 
     def _fill_slot_menu(self, m: QMenu, kind: str = "login_slot", first: int = 3) -> None:
-        """[다른 자리] 메뉴: first자리부터 보낼 컴퓨터들 중 가장 많은 자리 수까지 (MSW 로그인은 1자리부터)."""
+        """로그인 메뉴: 위 = 게임으로, 아래 = first자리부터 보낼 컴퓨터들 중 가장 많은 자리 수까지 (MSW 로그인은 1자리부터)."""
         m.clear()
         targets = [p for p in self.pcs if p.id in self.checked]
         if not targets and self.current_pc:
             targets = [p for p in self.pcs if p.id == self.current_pc]
+        for g in GAMES:
+            n = sum(bool(game_slots(p, g)) for p in targets)
+            a = m.addAction(f"{g} 로그인" + (f"  ({n}대)" if len(targets) > 1 else "" if n else "  (없음)"),
+                            lambda g=g: self._send_game_login(kind, g))
+            a.setEnabled(n > 0 or not targets)
+        m.addSeparator()
         most = max((p.slot_count for p in (targets or self.pcs)), default=2)
         if most < first:
             a = m.addAction(f"{first}자리 이상인 컴퓨터가 없어요")
@@ -1799,6 +1807,39 @@ class AgentsTab(QWidget):
                 self, "PC 조종", f"{len(targets)}대에 [{kind_label(kind, arg)}] 명령을 보낼까요?") != QMessageBox.Yes:
             return
         self._send_to(targets, [f"{p.no}. {p.name}: 연결된 실행기가 없음" for p in no_agent], kind, arg)
+
+    def _send_game_login(self, kind: str, game: str) -> None:
+        """게임으로 로그인: 컴퓨터마다 용도가 그 게임인 자리로. 겹치면 어느 계정인지 묻는다."""
+        title = "PC 조종"
+        ids = set(self.checked) or ({self.current_pc} if self.current_pc else set())
+        if not ids:
+            QMessageBox.information(self, title, "명령을 보낼 컴퓨터를 체크하거나 표에서 고르세요.")
+            return
+        try:      # 다른 사람이 방금 자리나 용도를 바꿨을 수 있어서, 보내기 바로 전에 다시 읽음 (엉뚱한 계정 로그인 방지)
+            pcs = [p for p in self.repo.list_pcs() if p.id in ids]
+        except RepoError as e:
+            QMessageBox.warning(self, title, f"자리 정보를 읽지 못해서 보내지 않았어요: {e}")
+            return
+        found, missing = [], []
+        for p in pcs:
+            slots = game_slots(p, game)
+            if p.id not in self.agents:
+                missing.append(f"{p.no}. {p.name}: 연결된 실행기가 없음")
+            elif not slots:
+                missing.append(f"{p.no}. {p.name}: 용도가 {game}인 자리가 없음")
+            else:
+                found.append((p, slots))
+        if not found:
+            QMessageBox.warning(self, title, f"{game}(으)로 로그인할 수 있는 컴퓨터가 없어요.\n작업장에서 자리 용도를 정해 주세요.\n\n"
+                                + "\n".join(missing[:15]))
+            return
+        pick = {p.id: s[0] for p, s in found}
+        if len(pcs) > 1 or any(len(s) > 1 for _p, s in found):
+            dlg = GameLoginDialog("MSW 로그인" if kind == "msw_login" else "로그인", game, found, missing, self.accs, self)
+            if not dlg.exec():
+                return
+            pick, missing = dlg.picked(), []      # 못 보내는 컴퓨터는 창에서 이미 보여 줌
+        self._send_to([p for p, _s in found if p.id in pick], missing, kind, lambda p: str(pick[p.id]))
 
     def _reboot(self) -> None:
         """[PC 재부팅]: 한 대라도 꼭 한 번 더 묻는다 (열린 프로그램이 다 닫히니까)."""
