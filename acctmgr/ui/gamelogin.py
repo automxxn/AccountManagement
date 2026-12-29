@@ -4,10 +4,11 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QGridLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QGridLayout, QLabel, QMenu, QScrollArea, QVBoxLayout, QWidget
 
-from .common import T, muted, px, wheel_only_when_focused
+from .common import T, game_colors, muted, px, wheel_only_when_focused
 
 
 def game_slots(pc, game: str) -> list[int]:
@@ -24,6 +25,116 @@ def slot_text(pc, slot: int, game: str, accs: dict) -> str:
     ban = acc.ban(game)
     return " · ".join([f"{slot}자리"] + ([ch.nickname] if ch and ch.nickname else []) + [f"[{acc.provider}] {acc.login_id}"]) \
         + (f"  ⚠ {game} 정지" if ban.active() else "")
+
+
+def slot_marks(pcs: list, slot: int) -> list[tuple[str, str]]:
+    """자리 줄 오른쪽 표시 [(글, 게임)]. 게임 '' = 미정(테두리만), '-' = 흐린 글. 여러 대면 게임마다 몇 대인지."""
+    count: dict[str, int] = {}
+    for p in pcs:
+        if slot <= len(p.slots):
+            key = (p.uses[slot - 1] if slot <= len(p.uses) else "") if p.slots[slot - 1] else "-"
+            count[key] = count.get(key, 0) + 1
+    many = len(pcs) > 1
+    out = []
+    for g, n in sorted(count.items(), key=lambda x: (x[0] in ("-", ""), -x[1])):
+        name = "비어 있음" if g == "-" else g or "미정"
+        out.append((f"{name} {n}" if many else name, g))
+    return out
+
+
+class LoginMenu(QMenu):
+    """로그인 메뉴: 게임은 그 게임 색 꼬리표로, 자리 줄은 오른쪽 끝에 그 자리의 게임을 보여 줌.
+    누르기·키보드는 보통 메뉴 그대로이고 그림만 덧그린다."""
+
+    def clear(self) -> None:
+        super().clear()
+        self.rows: dict = {}      # 항목 → (게임 or None, 오른쪽 표시 [(글, 게임)])
+
+    def add_game(self, game: str, note: str, slot) -> object:
+        a = self.addAction(f"{game} 로그인", slot)
+        self.rows[a] = (game, [(note, "-")] if note else [])
+        return a
+
+    def add_slot(self, text: str, marks: list, slot) -> object:
+        a = self.addAction(text, slot)
+        self.rows[a] = (None, marks)
+        return a
+
+    def _pill_font(self) -> QFont:
+        f = QFont(self.font())
+        f.setPixelSize(px(12))
+        f.setBold(True)
+        return f
+
+    def _pill_w(self, text: str) -> int:
+        return QFontMetrics(self._pill_font()).horizontalAdvance(text) + px(16)
+
+    def _game_w(self) -> int:
+        return max((self._pill_w(g) for g, _m in self.rows.values() if g), default=0)
+
+    def fit(self) -> None:
+        """꼬리표까지 들어갈 폭 확보 (항목을 다 넣은 뒤에)."""
+        self.ensurePolished()
+        fm = self.fontMetrics()
+        need = 0
+        for a, (game, marks) in self.rows.items():
+            left = self._game_w() + px(8) + fm.horizontalAdvance("로그인") if game else fm.horizontalAdvance(a.text())
+            need = max(need, left + px(24) + sum(self._mark_w(t, g) + px(5) for t, g in marks))
+        self.setMinimumWidth(need + 2 * px(16) + 12)
+
+    def _mark_w(self, text: str, game: str) -> int:
+        return self.fontMetrics().horizontalAdvance(text) if game == "-" else self._pill_w(text)
+
+    def _pill(self, p: QPainter, x: float, cy: float, w: float, text: str, game: str) -> None:
+        h = px(20)
+        r = QRectF(x + 0.5, cy - h / 2 + 0.5, w - 1, h - 1)
+        if game:
+            bg, fg = game_colors(game)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(bg))
+        else:
+            fg = T("muted")
+            p.setPen(QColor(T("input_border")))
+            p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r, h / 2, h / 2)
+        p.setPen(QColor(fg))
+        p.setFont(self._pill_font())
+        p.drawText(r, Qt.AlignCenter, text)
+
+    def paintEvent(self, e) -> None:
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pad = px(16)
+        for a, (game, marks) in self.rows.items():
+            r = QRectF(self.actionGeometry(a))
+            cy = r.center().y()
+            if game:       # 글자 대신 [게임 색 꼬리표] 로그인
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(T("surface")))
+                p.drawRect(r)
+                if a is self.activeAction() and a.isEnabled():
+                    p.setBrush(QColor(T("accent_soft")))
+                    p.drawRoundedRect(r, 6, 6)
+                p.setOpacity(1.0 if a.isEnabled() else 0.4)
+                w = self._game_w()
+                self._pill(p, r.left() + pad, cy, w, game, game)
+                p.setFont(self.font())
+                p.setPen(QColor(T("ink")))
+                p.drawText(r.adjusted(pad + w + px(8), 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, "로그인")
+            x = r.right() - pad
+            for text, g in reversed(marks):
+                w = self._mark_w(text, g)
+                x -= w
+                if g == "-":
+                    p.setFont(self.font())
+                    p.setPen(QColor(T("muted")))
+                    p.drawText(QRectF(x, r.top(), w + 1, r.height()), Qt.AlignLeft | Qt.AlignVCenter, text)
+                else:
+                    self._pill(p, x, cy, w, text, g)
+                x -= px(5)
+            p.setOpacity(1.0)
+        p.end()
 
 
 class GameLoginDialog(QDialog):

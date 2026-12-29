@@ -29,7 +29,7 @@ from .common import (
 from . import sheet as _sheet
 from .bg import bg, reload_async
 from .charimg import images
-from .gamelogin import GameLoginDialog, game_slots
+from .gamelogin import GameLoginDialog, LoginMenu, game_slots, slot_marks
 from .pcaccounts import PcAccounts
 from .pcboard import PcBoard, fit_box
 from .schedlines import best_sessions, card_key, late_counts, pc_lines
@@ -948,7 +948,7 @@ class AgentsTab(QWidget):
         more = button("게임·자리", "primary", None,
                       "게임 = 컴퓨터마다 자리 용도가 그 게임인 계정으로 로그인 (컴퓨터마다 자리 번호가 달라도 돼요)\n"
                       "자리 = 3자리부터의 계정으로 로그인 · 실행기 26.12.7.1부터 돼요")
-        more_menu = QMenu(more)
+        more_menu = LoginMenu(more)
         more_menu.aboutToShow.connect(lambda menu=more_menu: self._fill_slot_menu(menu))   # 자리 수가 바뀔 수 있어서 열 때마다 채움
         more.setMenu(more_menu)
         ld_block = block("LD CLOUD", send("start"), send("restart"), send("close"),
@@ -976,7 +976,7 @@ class AgentsTab(QWidget):
         msw_tip = (f"그 컴퓨터에 깔린 메이플스토리 월드 PC 버전 (LD CLOUD와 따로)\n실행기 {MSW_VERSION}부터 돼요")
         msw_login = button("로그인", "primary", None, "MSW를 켜고, 브라우저에 뜬 로그인 페이지에 고른 게임이나 자리의 계정을 넣어 로그인해요\n"
                            f"봇 확인이나 추가 인증이 나오면 멈춰요 · 실행기 {MSW_VERSION}부터 돼요")
-        msw_menu = QMenu(msw_login)
+        msw_menu = LoginMenu(msw_login)
         msw_menu.aboutToShow.connect(lambda menu=msw_menu: self._fill_slot_menu(menu, "msw_login", 1))
         msw_login.setMenu(msw_menu)
         msw_block = block("MSW", send("msw_run", "실행", tip=msw_tip), send("msw_stop", "종료", tip="msw.exe를 바로 꺼요"),
@@ -1771,7 +1771,7 @@ class AgentsTab(QWidget):
         m.addAction("게임 구분 없이 (AMP가 하나뿐일 때)" if kind == "amp_run" else "모든 AMP",
                     lambda: self._send_checked(kind, ""))
 
-    def _fill_slot_menu(self, m: QMenu, kind: str = "login_slot", first: int = 3) -> None:
+    def _fill_slot_menu(self, m: LoginMenu, kind: str = "login_slot", first: int = 3) -> None:
         """로그인 메뉴: 위 = 게임으로, 아래 = first자리부터 보낼 컴퓨터들 중 가장 많은 자리 수까지 (MSW 로그인은 1자리부터)."""
         m.clear()
         targets = [p for p in self.pcs if p.id in self.checked]
@@ -1779,17 +1779,17 @@ class AgentsTab(QWidget):
             targets = [p for p in self.pcs if p.id == self.current_pc]
         for g in GAMES:
             n = sum(bool(game_slots(p, g)) for p in targets)
-            a = m.addAction(f"{g} 로그인" + (f"  ({n}대)" if len(targets) > 1 else "" if n else "  (없음)"),
-                            lambda g=g: self._send_game_login(kind, g))
+            a = m.add_game(g, "" if not targets else f"{n}대" if len(targets) > 1 else "" if n else "없음",
+                           lambda g=g: self._send_game_login(kind, g))
             a.setEnabled(n > 0 or not targets)
         m.addSeparator()
         most = max((p.slot_count for p in (targets or self.pcs)), default=2)
         if most < first:
             a = m.addAction(f"{first}자리 이상인 컴퓨터가 없어요")
             a.setEnabled(False)
-            return
         for n in range(first, most + 1):
-            m.addAction(f"{n}자리 로그인", lambda n=n: self._send_checked(kind, str(n)))
+            m.add_slot(f"{n}자리 로그인", slot_marks(targets, n), lambda n=n: self._send_checked(kind, str(n)))
+        m.fit()
 
     def _send_checked(self, kind: str, arg: str = "") -> None:
         targets = [p for p in self.pcs if p.id in self.checked]
