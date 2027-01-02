@@ -431,7 +431,20 @@ class WorkplaceTab(QWidget):
         self.panel_lay = QVBoxLayout(self.panel_body)
         self.panel_lay.setContentsMargins(20, 16, 20, 18)
         self.panel_lay.setSpacing(10)
-        pl.addWidget(self.panel_body, 1)
+        # 창이 작으면 칸 전체가 스크롤되고 (게임 버튼이 눌려 잘리지 않게), 아래 버튼(넣기·빼기 등)은 늘 보인다
+        self.panel_body.setObjectName("scrollHost")
+        self.panel_scroll = QScrollArea()
+        self.panel_scroll.setWidgetResizable(True)
+        self.panel_scroll.setFrameShape(QFrame.NoFrame)
+        self.panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.panel_scroll.setWidget(self.panel_body)
+        pl.addWidget(self.panel_scroll, 1)
+        self.panel_foot = QWidget()
+        self.foot_lay = QVBoxLayout(self.panel_foot)
+        self.foot_lay.setContentsMargins(20, 10, 20, 18)
+        self.foot_lay.setSpacing(10)
+        pl.addWidget(self.panel_foot)
+        self._panel_key = None
         body.addWidget(self.panel)
         root.addLayout(body, 1)
 
@@ -1088,8 +1101,18 @@ class WorkplaceTab(QWidget):
                 elif item.layout():
                     clear(item.layout())
         clear(self.panel_lay)
+        clear(self.foot_lay)
 
     def _render_panel(self) -> None:
+        bar = self.panel_scroll.verticalScrollBar()
+        key = (self.selected, self.selected_cell)
+        keep = bar.value() if key == self._panel_key else 0     # 다른 자리를 고르면 맨 위부터
+        self._panel_key = key
+        self._fill_panel()
+        self.panel_foot.setVisible(self.foot_lay.count() > 0)
+        QTimer.singleShot(0, lambda: bar.setValue(keep))
+
+    def _fill_panel(self) -> None:
         self._clear_panel()
         L = self.panel_lay
         if not self.selected and self.selected_cell and self._pc(self.selected_cell[0]):
@@ -1281,11 +1304,7 @@ class WorkplaceTab(QWidget):
             warn.setStyleSheet(f"color:{T('danger')}; background:{T('danger_soft')}; border:1px solid {T('danger_line')};"
                                f" border-radius:{px(8)}px; padding:{px(8)}px {px(10)}px;")
             L.addWidget(warn)
-        # 계정 정보는 길어지면 이 안에서만 스크롤 (창이 작아도 용도와 아래 버튼은 항상 보이게)
-        info = QWidget()
-        info.setObjectName("panelInfo")
-        I = QVBoxLayout(info)
-        I.setContentsMargins(0, 0, px(6), 0)
+        I = QVBoxLayout()
         I.setSpacing(px(10))
         bans = a.ban_labels()
         if bans:
@@ -1312,24 +1331,20 @@ class WorkplaceTab(QWidget):
             self._field(grid, i, k, v, c)
         grid.setColumnStretch(1, 1)
         I.addLayout(grid)
-        I.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea, QWidget#panelInfo { background: transparent; }")
-        scroll.setMinimumHeight(px(90))
-        scroll.setWidget(info)
-        L.addWidget(scroll, 1)
+        L.addLayout(I)
+        L.addStretch(1)
+        F = self.foot_lay
         can_edit = self.repo.me.can("can_edit_account")
-        L.addWidget(button("계정 수정" if can_edit else "계정 정보 보기", "primary" if can_edit else "",
-                           lambda: self.open_slot(*self.selected)))
+        main = QHBoxLayout()
+        main.addWidget(button("계정 수정" if can_edit else "계정 정보 보기", "primary" if can_edit else "",
+                              lambda: self.open_slot(*self.selected)), 1)
+        main.addWidget(button("자리에서 빼기", "danger", lambda: self._unassign(a, pc.id, slot)), 1)
+        F.addLayout(main)
         acts = QHBoxLayout()
         acts.addWidget(button("다른 자리로 옮기기", "", lambda: self._move(a, pc.id, slot)), 1)
         acts.addWidget(button("다른 자리로 복사", "", lambda: self._copy(a, pc.id, slot),
                               "이 계정을 이 컴퓨터의 빈 자리에 다른 용도(게임)로 하나 더 넣어요. 지금 자리는 그대로예요."), 1)
-        L.addLayout(acts)   # 패널이 좁아서 빼기는 아랫줄에
-        L.addWidget(button("자리에서 빼기", "danger", lambda: self._unassign(a, pc.id, slot)))
+        F.addLayout(acts)
 
     def _render_picker(self) -> None:
         L = self.panel_lay
@@ -1358,10 +1373,11 @@ class WorkplaceTab(QWidget):
         self.pick_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.pick_list.setWordWrap(True)
         self.pick_list.itemDoubleClicked.connect(lambda _: self._assign_selected())
+        self.pick_list.setMinimumHeight(px(200))     # 창이 작아도 계정이 몇 개는 보이게
         L.addWidget(self.pick_list, 1)
         self.pick_btn = button(f"이 자리에 {self.pick_game} 용도로 넣기" if self.pick_game else "용도를 먼저 고르세요",
                                "primary", self._assign_selected)
-        L.addWidget(self.pick_btn)
+        self.foot_lay.addWidget(self.pick_btn)
         self.pick_search.textChanged.connect(self._fill_picker)
         self.pick_provider.currentTextChanged.connect(self._fill_picker)
         self.pick_ban.currentTextChanged.connect(self._fill_picker)
