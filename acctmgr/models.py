@@ -368,9 +368,10 @@ def owner_rule_violation(acc: Account, target_pc_id: int, accounts: list[Account
     """acc를 target_pc_id 컴퓨터에 넣으면 명의자 규칙을 어기는지. 어기면 이유, 괜찮으면 None.
 
     규칙: 같은 명의자 계정은 작업장 전체에 최대 2개까지, 그리고 그 2개는 같은 컴퓨터에 있어야 한다.
+    이미 그 컴퓨터에 들어 있는 계정은 따지지 않는다 (용도만 다르게 한 자리 더 쓰는 것이라 계정이 늘지 않음).
     """
     key = acc.owner_key
-    if not key:
+    if not key or any(x.pc_id == target_pc_id for x in acc.locations):
         return None
     others = [a for a in accounts if a.id != acc.id and a.location and a.owner_key == key]
     if len(others) >= MAX_PER_OWNER:

@@ -428,6 +428,8 @@ class Repository:
 
     def _check_place(self, account_id: int, game: str, pc_id: int, moving: tuple | None = None) -> None:
         """그 컴퓨터에 그 용도로 넣을 수 있는지. moving: 옮기는 중인 (컴퓨터, 자리)는 빼고 본다."""
+        if moving and moving[0] == pc_id:
+            return      # 같은 컴퓨터 안에서 자리만 옮김 (계정도 용도도 그대로)
         accs = self.list_accounts()
         acc = next((a for a in accs if a.id == account_id), None)
         if acc:

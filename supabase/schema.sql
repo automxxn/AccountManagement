@@ -766,6 +766,7 @@ end $$;
 -- ============================================================ 명의자 규칙
 -- 같은 명의자 계정은 팀 작업장 전체에 최대 2개까지, 그리고 그 2개는 같은 컴퓨터에만 넣을 수 있다.
 -- 명의자 이름이 비어 있으면 연락처로 판단하고, 둘 다 없으면 규칙을 적용하지 않는다.
+-- 이미 그 컴퓨터에 들어 있는 계정은 따지지 않는다 (용도만 다르게 한 자리 더 쓰거나, 그 안에서 자리만 옮기는 것).
 create or replace function public._owner_key(p_owner text, p_contact text) returns text
 language sql immutable as $$
     select coalesce(nullif(trim(coalesce(p_owner, '')), ''), nullif(trim(coalesce(p_contact, '')), ''))
@@ -780,7 +781,7 @@ declare
     v_other bigint;
 begin
     select _owner_key(owner, contact), team_id into v_key, v_team from accounts where id = p_account;
-    if v_key is null then
+    if v_key is null or exists (select 1 from assignments where account_id = p_account and pc_id = p_pc) then
         return;
     end if;
     select count(distinct a.id), min(s.pc_id) filter (where s.pc_id <> p_pc)
