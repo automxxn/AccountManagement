@@ -52,6 +52,7 @@ SLOT3_VERSION = "26.12.7.1"        # 3자리부터 계정을 받는 실행기
 SLOT_SETTING_VERSION = "26.12.8.2"  # 3자리부터 재시작·단축키, '실행기에 들어 있음' 확인
 REBOOT_VERSION = "26.12.8.2"        # PC 재부팅 명령을 아는 실행기
 MSW_VERSION = "26.12.29.1"        # MSW PC 버전 실행·종료·로그인을 아는 실행기
+MSI_VERSION = "27.1.2.1"          # MSI 종료를 아는 실행기
 WALLPAPER_VERSION = "26.12.8.3"     # 바탕화면 만들기를 아는 실행기
 
 
@@ -967,6 +968,9 @@ class AgentsTab(QWidget):
             amp.append(b)
         amp_block = block("AMP", *amp, icon="amp", tone="amp", tip="게임별 AMP 실행·종료")
         map_block = block("MAP", send("map_run", "실행"), send("map_stop", "종료"), icon="map", tone="map")
+        msi_tip = ("켜져 있는 MSI(MSW Live HUD)를 바로 꺼요. 이름만 같은 다른 MSI.exe는 끄지 않아요\n"
+                   f"실행기 {MSI_VERSION}부터 돼요")
+        msi_block = block("MSI", send("msi_stop", "종료", tip=msi_tip), icon="msi", tone="msi", tip=msi_tip)
         mem_tip = ("그 PC에 깔린 Mem Reduct를 실행기가 찾아서 써요 (설치 위치가 달라도 돼요).\n"
                    "메모리 정리 = Mem Reduct의 [메모리 정리] 버튼과 같은 정리예요. Mem Reduct가 꺼져 있어도 돼요 (10~30초)\n"
                    "실행기 26.12.3.1부터 돼요")
@@ -1014,8 +1018,8 @@ class AgentsTab(QWidget):
                                  "체크한 컴퓨터의 정한 클라우드를 지우고 실행기 연결을 끊어요. 실행기는 연결 대기로 돌아가요"))
         manage_block = block("연결 관리", *manage, icon="link", tip="체크한 컴퓨터와 실행기 PC의 연결") if manage else None
         self.cmd_grid = BlockRows([sel_block, ld_block, login_block, msw_block,      # 게임
-                                   amp_block, map_block, mem_block, pc_block,           # 프로그램 · 컴퓨터
-                                   launcher, set_block, manage_block], spacing=px(6))
+                                   amp_block, map_block, msi_block, mem_block,          # 프로그램
+                                   pc_block, launcher, set_block, manage_block], spacing=px(6))
 
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)

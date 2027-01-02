@@ -3,6 +3,7 @@
 - ld    : LD CLOUD (주황 둥근 네모 + 흰 구름)
 - amp   : AMP (빨간 번개)
 - map   : MAP (실제 아이콘이 없는 기본 프로그램 모양 → 파란 창)
+- msi   : MSI (청록 막대 그래프 창)
 - mem   : Mem Reduct (초록 메모리 카드)
 - agent : 우리 실행기 (남색 네모 + 청록 화살표 + 재생)
 - pc / settings / link : 보낼 컴퓨터, 실행기 설정, 연결 관리 (회색 선 그림)
@@ -14,7 +15,7 @@ from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtWidgets import QApplication
 
 # 묶음 테두리·제목에 살짝 쓰는 색 (아이콘의 대표색)
-TONES = {"ld": "#FF9A1F", "amp": "#F0325A", "map": "#2F80ED", "mem": "#22A447", "agent": "#2EC4C4", "msw": "#8B5CF6"}
+TONES = {"ld": "#FF9A1F", "amp": "#F0325A", "map": "#2F80ED", "msi": "#0EA5A0", "mem": "#22A447", "agent": "#2EC4C4", "msw": "#8B5CF6"}
 
 _GRAY = "#8C96A8"
 
@@ -28,6 +29,8 @@ SVG = {
            '<path d="M2.5 7h19" stroke="#7A8699" stroke-width="1.2"/>'
            '<rect x="9.5" y="9" width="9.5" height="9" rx="0.8" fill="#1E7BE0"/>'
            '<path d="M5 10h3M5 12.5h3M5 15h3" stroke="#9AA5B5" stroke-width="1.2" stroke-linecap="round"/>',
+    "msi": '<rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="#0EA5A0"/>'
+           '<path d="M7 16.5v-4M12 16.5v-9M17 16.5v-6" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/>',
     "mem": '<rect x="1.5" y="5.5" width="21" height="11" rx="1.5" fill="#22A447"/>'
            '<rect x="4" y="7.5" width="6" height="6.5" rx="0.8" fill="#E4ECE6" stroke="#1E6B35" stroke-width="0.8"/>'
            '<rect x="13" y="7.5" width="6" height="6.5" rx="0.8" fill="#E4ECE6" stroke="#1E6B35" stroke-width="0.8"/>'
